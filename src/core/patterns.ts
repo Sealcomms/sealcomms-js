@@ -145,12 +145,42 @@ export class PathPatternList {
   }
 }
 
+/** URL path of a base (absolute URL or path), normalized without trailing "/"; "" for the root. */
+export function basePathOf(apiBase: string | URL): string {
+  let p: string;
+  if (apiBase instanceof URL) p = apiBase.pathname;
+  else if (/^[a-z][a-z0-9+.-]*:/i.test(apiBase)) p = new URL(apiBase).pathname;
+  else p = apiBase.split(/[?#]/)[0] ?? '';
+  while (p.endsWith('/')) p = p.slice(0, -1);
+  return p;
+}
+
+/**
+ * Path relative to a base path (4.7): strips the base when the path equals it (giving "/") or starts with
+ * it followed by "/". Returns null for a path outside the base. An empty base strips nothing.
+ */
+export function relativeToBase(path: string, basePath: string): string | null {
+  let base = basePath;
+  while (base.endsWith('/')) base = base.slice(0, -1);
+  if (base === '') return path === '' ? '/' : path;
+  if (path === base) return '/';
+  if (path.startsWith(`${base}/`)) return path.slice(base.length) || '/';
+  return null;
+}
+
 /**
  * Plain sending decision of 8.5: a route goes out unsealed only if it matches both the client's own
- * exclusions and the verified published `excluded_routes`. Invalid patterns and over-limit paths never match.
+ * exclusions and the verified published `excluded_routes`. With `apiBase`, both lists are matched against
+ * the path relative to the URL path of `apiBase` (4.7) and a path outside it never matches. Invalid
+ * patterns and over-limit paths never match.
  */
-export function plainAllowed(input: { local: readonly string[]; published: readonly string[]; path: string }): boolean {
+export function plainAllowed(input: { local: readonly string[]; published: readonly string[]; path: string; apiBase?: string | URL }): boolean {
   if (!withinLimits('path', input.path)) return false;
+  if (input.apiBase !== undefined) {
+    const rel = relativeToBase(input.path, basePathOf(input.apiBase));
+    if (rel === null) return false;
+    return plainAllowed({ local: input.local, published: input.published, path: rel });
+  }
   const matchesAny = (list: readonly string[]) =>
     list.some((p) => {
       try {

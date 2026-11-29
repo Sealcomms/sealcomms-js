@@ -485,7 +485,7 @@ describe('sealed requests and responses (8.5, 8.7)', () => {
   });
 
   it('passes excluded routes and other origins through untouched', async () => {
-    const h = await loggedIn({ publishedExclusions: ['/api/public/ping'] });
+    const h = await loggedIn({ publishedExclusions: ['/public/ping'] });
     const res = await h.client.fetch('/public/ping', { method: 'POST', body: 'hello' });
     expect(((await res.json()) as { body: string }).body).toBe('hello');
     expect(h.server.log.at(-1)!.headers['x-sealcomms-proof']).toBeUndefined();
@@ -652,15 +652,39 @@ describe('sealed requests and responses (8.5, 8.7)', () => {
     await expect(ssr.client.fetch('/public/ping', { method: 'POST', body: 'x' })).rejects.toMatchObject({ code: 'exclusion_not_published' });
     expect(ssr.server.log.length).toBe(before);
     // The build-time list must also cover the route.
-    const narrow = await loggedIn({ publishedExclusions: ['/api/public/other'], logger: quiet });
+    const narrow = await loggedIn({ publishedExclusions: ['/public/other'], logger: quiet });
     await expect(narrow.client.fetch('/public/ping', { method: 'POST', body: 'x' })).rejects.toMatchObject({ code: 'exclusion_not_published' });
     // Browser-like clients rely on the verified run-time list.
     const browser = await loggedIn({ serverSide: false, logger: quiet });
     expect((await browser.client.fetch('/public/ping', { method: 'POST', body: 'x' })).status).toBe(200);
   });
 
+  it('matches route lists relative to the apiBase path; a path outside it is never plain (4.7)', async () => {
+    const quiet = { warn: () => undefined, error: () => undefined };
+    const h = await loggedIn({ excludedRoutes: ['/public/**'], publishedExclusions: ['/public/**'], logger: quiet });
+    // Inside the base: relative /public/ping is excluded and published.
+    expect((await h.client.fetch('/public/ping', { method: 'POST', body: 'x' })).status).toBe(200);
+    // Outside the base (same origin): not excluded, so it is sealed and needs a session route.
+    h.server.route('GET', '/public/ping', () => ({ status: 200, json: 'sealed' }));
+    const before = h.server.log.length;
+    await h.client.fetch('https://app.example.test/public/ping', { headers: h.auth() }).catch(() => undefined);
+    const sent = h.server.log.slice(before).at(-1);
+    expect(sent?.headers['x-sealcomms-proof']).toBeDefined();
+  });
+
+  it('server-side: sends the user address in x-forwarded-for on every request (F4)', async () => {
+    const h = harness({ forwardedFor: () => '198.51.100.7, 10.0.0.2' });
+    await h.client.start();
+    await h.login();
+    await h.client.fetch('/v1/notes', { headers: { ...h.auth(), 'x-forwarded-for': '6.6.6.6' } });
+    for (const l of h.server.log) expect(l.headers['x-forwarded-for']).toBe('198.51.100.7, 10.0.0.2');
+    const browser = harness({ serverSide: false, forwardedFor: '1.2.3.4' });
+    await browser.client.start();
+    expect(browser.server.log.at(-1)!.headers['x-forwarded-for']).toBeUndefined();
+  });
+
   it('refuses an oversized path before exclusion matching (route_too_long)', async () => {
-    const h = await loggedIn({ excludedRoutes: ['/public/**'], publishedExclusions: ['/api/public/**'] });
+    const h = await loggedIn({ excludedRoutes: ['/public/**'], publishedExclusions: ['/public/**'] });
     const before = h.server.log.length;
     const long = `/public/${'x'.repeat(2100)}`;
     await expect(h.client.fetch(long, { method: 'POST', body: 'x' })).rejects.toMatchObject({ code: 'route_too_long' });
@@ -721,7 +745,7 @@ describe('sealed requests and responses (8.5, 8.7)', () => {
   });
 
   it('sends plain only to routes excluded locally and published by the server', async () => {
-    const h = await loggedIn({ excludedRoutes: ['/public/*'], publishedExclusions: ['/api/public/**'], logger: { warn: () => undefined, error: () => undefined } });
+    const h = await loggedIn({ excludedRoutes: ['/public/*'], publishedExclusions: ['/public/**'], logger: { warn: () => undefined, error: () => undefined } });
     expect((await h.client.fetch('/public/ping', { method: 'POST', body: 'x' })).status).toBe(200);
     const before = h.server.log.length;
     await expect(h.client.fetch('/public/secret', { method: 'POST', body: 'x' })).rejects.toMatchObject({

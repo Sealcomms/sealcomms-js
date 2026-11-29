@@ -528,7 +528,7 @@ describe('negative.json', () => {
   describe('plain_allowed (8.5)', () => {
     for (const c of byKind('plain_allowed')) {
       it(c.name, () => {
-        expect({ allowed: plainAllowed({ local: c.local, published: c.published, path: c.path }) }).toEqual(c.expect);
+        expect({ allowed: plainAllowed({ local: c.local, published: c.published, path: c.path, apiBase: c.api_base }) }).toEqual(c.expect);
       });
     }
   });

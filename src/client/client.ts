@@ -103,6 +103,12 @@ export interface SealcommsClientOptions {
   /** Treat this client as server-side (Node/SSR). Default: true when there is no `window`/`document`. */
   serverSide?: boolean;
   /**
+   * Server-side clients acting for a user (SSR): the `x-forwarded-for` value to send on every request,
+   * i.e. the user's address appended to a trusted incoming chain, or the socket peer alone (F4, 10).
+   * Build it with `forwardedFor()` from `@santosalan/sealcomms/bff`. Ignored in browsers.
+   */
+  forwardedFor?: string | (() => string | null | undefined);
+  /**
    * Headers that authenticate the mechanism's own session requests (incident reports of 5.4), e.g. the
    * bearer token. Cookie sessions need nothing beyond `credentials`.
    */
@@ -227,7 +233,18 @@ export class SealcommsClient {
     this.dev = options.dev === true;
     const f = options.fetch ?? globalThis.fetch;
     if (typeof f !== 'function') throw new TypeError('fetch is not available');
-    this.fetchImpl = (input, init) => f(input, init);
+    this.fetchImpl = (input, init) => {
+      const xff = this.serverSide ? this.forwardedForValue() : null;
+      if (!xff) return f(input, init);
+      if (typeof Request !== 'undefined' && input instanceof Request) {
+        const req = new Request(input, init);
+        req.headers.set('x-forwarded-for', xff);
+        return f(req);
+      }
+      const headers = new Headers(init?.headers);
+      headers.set('x-forwarded-for', xff);
+      return f(input, { ...init, headers });
+    };
     this.nowMs = options.now ?? (() => Date.now());
     this.endpoints = { ...DEFAULT_ENDPOINTS, ...(options.endpoints ?? {}) };
     const basePath = this.base.pathname;
@@ -562,11 +579,25 @@ export class SealcommsClient {
   private publishedAllows(pathname: string): boolean {
     const path = normalizePath(pathname);
     const published = this.good?.decision.excludedRoutes ?? [];
-    if (!plainAllowed({ local: ['/**'], published, path })) return false;
+    // Both lists are relative to the apiBase path (4.7); a path outside it never goes out in plain.
+    if (!plainAllowed({ local: ['/**', '/'], published, path, apiBase: this.base })) return false;
     const buildTime = this.options.publishedExclusions;
-    if (buildTime) return plainAllowed({ local: ['/**'], published: buildTime, path });
+    if (buildTime) return plainAllowed({ local: ['/**', '/'], published: buildTime, path, apiBase: this.base });
     // Server-side clients need the build-time copy (N7).
     return !this.serverSide;
+  }
+
+  private warnedNoForwardedFor = false;
+
+  private forwardedForValue(): string | null {
+    const o = this.options.forwardedFor;
+    const v = typeof o === 'function' ? o() : o;
+    if (v) return v;
+    if (!this.warnedNoForwardedFor) {
+      this.warnedNoForwardedFor = true;
+      this.warn('sealcomms: server-side client without forwardedFor; the API cannot tell users apart (F4)');
+    }
+    return null;
   }
 
   private get serverSide(): boolean {

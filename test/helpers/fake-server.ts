@@ -81,7 +81,7 @@ export class FakeServer {
   loginRoutes = new Set<string>(['/api/v1/auth/login']);
   excluded = new Set<string>(['/api/public/ping', '/api/public/secret']);
   /** Published exclusions (browser-facing path patterns). */
-  published: string[] = ['/api/public/ping'];
+  published: string[] = ['/public/ping'];
   sessions = new Map<string, Uint8Array>();
   handshakes = new Map<string, { secret: Uint8Array; expires: number }>();
   nonces = new Set<string>();

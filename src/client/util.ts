@@ -1,15 +1,11 @@
 // Route matching, URL handling, notices and timers for the client.
 import { DEFAULT_MESSAGES, type MessageKey } from '../core/errors.js';
-import { PathPatternList } from '../core/patterns.js';
+import { PathPatternList, relativeToBase } from '../core/patterns.js';
 import { normalizePath } from '../core/query.js';
 
-function withSlash(p: string): string {
-  return p.startsWith('/') ? p : `/${p}`;
-}
-
 /**
- * Matches a browser path against path patterns (4.6), both as the full path and relative to the API
- * base path. Invalid patterns and name patterns throw at construction.
+ * Matches a browser path against path patterns (4.6) relative to the URL path of `apiBase` (4.7). A path
+ * outside the base never matches. Invalid patterns and name patterns throw at construction.
  */
 export class RouteMatcher {
   private readonly list: PathPatternList;
@@ -21,13 +17,9 @@ export class RouteMatcher {
     return this.list.empty;
   }
 
-  matches(pathname: string, fullOnly = false): boolean {
-    const full = normalizePath(pathname);
-    if (this.list.matches(full)) return true;
-    if (fullOnly) return false;
-    const base = normalizePath(this.basePath);
-    if (base !== '/' && (full === base || full.startsWith(`${base}/`))) return this.list.matches(normalizePath(withSlash(full.slice(base.length))));
-    return false;
+  matches(pathname: string): boolean {
+    const rel = relativeToBase(normalizePath(pathname), this.basePath);
+    return rel !== null && this.list.matches(normalizePath(rel));
   }
 }
 

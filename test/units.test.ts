@@ -143,10 +143,13 @@ describe('form fields (9.3)', () => {
 });
 
 describe('routing helpers', () => {
-  it('matches path patterns against the full path and the path relative to the API base', () => {
+  it('matches path patterns only against the path relative to the API base (4.7)', () => {
     const m = new RouteMatcher(['/public/**', '/auth/callback', '/files/*/raw'], '/api');
     expect(m.matches('/api/public/x/y')).toBe(true);
-    expect(m.matches('/public')).toBe(true);
+    expect(m.matches('/public')).toBe(false); // outside the base: never matches
+    expect(m.matches('/apiary/public/x')).toBe(false); // not a segment-boundary prefix
+    expect(new RouteMatcher(['/'], '/api/').matches('/api')).toBe(true);
+    expect(new RouteMatcher(['/api/public/**'], '/api').matches('/api/public/x')).toBe(false); // absolute patterns are not matched
     expect(m.matches('/api/auth/callback/')).toBe(true);
     expect(m.matches('/api/files/7/raw')).toBe(true);
     expect(m.matches('/api/files/7/8/raw')).toBe(false);
