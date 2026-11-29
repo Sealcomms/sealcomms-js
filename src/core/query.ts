@@ -35,7 +35,7 @@ function compareBytes(a: Uint8Array, b: Uint8Array): number {
 
 export type QueryPair = [Uint8Array, Uint8Array];
 
-/** normalize_query(q) of 7.3: byte-string pairs sorted by name then value, duplicates kept. */
+/** normalize_query(q) of 7.3: byte-string pairs stable-sorted by name, duplicates kept in order. */
 export function normalizeQuery(q: string): QueryPair[] {
   const pairs: QueryPair[] = [];
   for (const part of q.split('&')) {
@@ -45,7 +45,8 @@ export function normalizeQuery(q: string): QueryPair[] {
     const value = eq === -1 ? '' : part.slice(eq + 1);
     pairs.push([decodeComponent(name), decodeComponent(value)]);
   }
-  pairs.sort((x, y) => compareBytes(x[0], y[0]) || compareBytes(x[1], y[1]));
+  // Stable sort by name only: values of one name keep their order (7.3).
+  pairs.sort((x, y) => compareBytes(x[0], y[0]));
   return pairs;
 }
 

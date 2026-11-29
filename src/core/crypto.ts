@@ -30,8 +30,41 @@ export function handshakeMessage(id: string, publicKeyB64: string, expiresAt: st
   return `${VERSION}\nhandshake\n${id}\n${publicKeyB64}\n${expiresAt}\n${audience}`;
 }
 
-export function detailsMessage(state: string, kid: string, publicKeyB64: string, signedAt: string, audience: string): string {
-  return `${VERSION}\ndetails\n${state}\n${kid}\n${publicKeyB64}\n${signedAt}\n${audience}`;
+export function detailsMessage(
+  state: string,
+  kid: string,
+  publicKeyB64: string,
+  signedAt: string,
+  audience: string,
+  params: string,
+  exclusions: string
+): string {
+  return `${VERSION}\ndetails\n${state}\n${kid}\n${publicKeyB64}\n${signedAt}\n${audience}\n${params}\n${exclusions}`;
+}
+
+/** The signed `params` line of 6.5, from the top-level params (decimal, fixed order). */
+export function paramsString(p: {
+  block_size: number;
+  segment_size: number;
+  parallel_segments: number;
+  window_minutes: number;
+  nonce_bytes: number;
+  replay_ttl: number;
+}): string {
+  return `block_size=${p.block_size};segment_size=${p.segment_size};parallel_segments=${p.parallel_segments};window_minutes=${p.window_minutes};nonce_bytes=${p.nonce_bytes};replay_ttl=${p.replay_ttl}`;
+}
+
+function compareBytes(a: Uint8Array, b: Uint8Array): number {
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) if (a[i] !== b[i]) return a[i]! - b[i]!;
+  return a.length - b.length;
+}
+
+/** exclusions = hex(SHA-256(join("\n", sort_bytes(dedupe(list)))))[0..32] (6.5). */
+export function exclusionsDigest(list: readonly string[]): string {
+  const unique = [...new Set(list)].map((x) => ({ x, b: utf8(x) }));
+  unique.sort((a, b) => compareBytes(a.b, b.b));
+  return toHex(sha256(utf8(unique.map((u) => u.x).join('\n')))).slice(0, 32);
 }
 
 export function signDetached(message: string, signingSecret: Uint8Array): string {
@@ -92,9 +125,15 @@ export function deriveBinding(ownSecret: Uint8Array, peerPublic: Uint8Array, cli
   }
 }
 
-/** minute_key = BLAKE2b-256(key = binding, msg = "sealcomms-v1/minute/" || MINUTE) (6.7). */
-export function minuteKey(binding: Uint8Array, minute: string): Uint8Array {
-  return blake2b256(binding, utf8(`${VERSION}/minute/${minute}`));
+export type Direction = 'req' | 'res';
+
+/**
+ * minute_key = BLAKE2b-256(key = binding, msg = "sealcomms-v1/minute/" || dir || "/" || MINUTE) (6.7).
+ * `req`: browser-to-API payloads and upload file keys; `res`: responses, descriptors and download file keys.
+ */
+export function minuteKey(binding: Uint8Array, minute: string, dir: Direction): Uint8Array {
+  if (dir !== 'req' && dir !== 'res') throw new TypeError('minute key direction must be "req" or "res"');
+  return blake2b256(binding, utf8(`${VERSION}/minute/${dir}/${minute}`));
 }
 
 /** file_key = BLAKE2b-256(key = minute_key, msg = "sealcomms-v1/file/" || prefix) (9.2). */

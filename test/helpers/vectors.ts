@@ -1,9 +1,23 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 
 const require = createRequire(import.meta.url);
-const specRoot = dirname(require.resolve('@santosalan/sealcomms-spec/package.json'));
+
+/** Spec checkout: SEALCOMMS_SPEC_DIR, an installed @santosalan/sealcomms-spec, or ../sealcomms-spec. */
+function findSpecRoot(): string {
+  const env = process.env['SEALCOMMS_SPEC_DIR'];
+  if (env) return env;
+  try {
+    return dirname(require.resolve('@santosalan/sealcomms-spec/package.json'));
+  } catch {
+    const sibling = join(dirname(new URL(import.meta.url).pathname), '..', '..', '..', 'sealcomms-spec');
+    if (existsSync(join(sibling, 'vectors'))) return sibling;
+    throw new Error('sealcomms-spec not found: set SEALCOMMS_SPEC_DIR or check it out next to this package');
+  }
+}
+
+export const specRoot = findSpecRoot();
 
 export const VECTOR_FILES = [
   'key-ids.json',
@@ -16,6 +30,8 @@ export const VECTOR_FILES = [
   'file-blocks.json',
   'bff-route.json',
   'query.json',
+  'route-patterns.json',
+  'client-ip.json',
   'negative.json'
 ] as const;
 

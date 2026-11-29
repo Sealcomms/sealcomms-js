@@ -40,7 +40,16 @@ export function checkManifest(carrier: Carrier, parts: readonly string[], envelo
   const body = envelope['body'];
   if (carrier === 'proof_with_body') {
     if (body === undefined) return { ok: false, error: 'plain_body' };
-    if (!isPlainObject(body) || !isPrefix(body['prefix']) || body['block_size'] !== BLOCK_SIZE || !isSize(body['size'])) return { ok: false, error: 'file_manifest' };
+    if (
+      !isPlainObject(body) ||
+      !isPrefix(body['prefix']) ||
+      body['block_size'] !== BLOCK_SIZE ||
+      !isSize(body['size']) ||
+      typeof body['type'] !== 'string' ||
+      body['type'] === ''
+    ) {
+      return { ok: false, error: 'file_manifest' };
+    }
     return { ok: true };
   }
   if (body !== undefined) return { ok: false, error: 'file_manifest' };

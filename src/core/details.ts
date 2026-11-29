@@ -1,5 +1,5 @@
 // Client decisions: details answer (8.2), handshake verification (8.4) and state change (8.6).
-import { detailsMessage, handshakeMessage, keyId, verifyWithPinned } from './crypto.js';
+import { detailsMessage, exclusionsDigest, handshakeMessage, keyId, paramsString, verifyWithPinned } from './crypto.js';
 import { VERSION, fromBase64, isPlainObject, parseTime } from './encoding.js';
 
 export type DetailsOutcome = 'secure' | 'plain' | 'unavailable';
@@ -20,7 +20,7 @@ export const DEFAULT_PARAMS: TransportParams = {
   parallel_segments: 2,
   window_minutes: 1,
   nonce_bytes: 24,
-  replay_ttl: 180
+  replay_ttl: 240
 };
 
 export interface DetailsDecision {
@@ -37,6 +37,8 @@ export interface DetailsDecision {
   signedAt: number | null;
   serverTime: number | null;
   params: TransportParams;
+  /** Published exclusions (browser-facing path patterns) of a `secure` answer; [] otherwise. */
+  excludedRoutes: string[];
   incident: 'details_signature' | 'downgrade_attempt' | null;
   /** Set when the decision is a dev-mode acceptance without verification. */
   devAccepted: boolean;
@@ -57,12 +59,14 @@ const STATES: readonly ServerState[] = ['secure', 'plain', 'misconfigured'];
 const PLAIN_WINDOW = 300;
 const SECURE_WINDOW = 86400;
 
-function readParams(raw: unknown): TransportParams {
-  const out: TransportParams = { ...DEFAULT_PARAMS };
-  if (!isPlainObject(raw)) return out;
+/** The six positive integers of `params`, or null (5.1, 8.2 step 1). */
+function readParams(raw: unknown): TransportParams | null {
+  if (!isPlainObject(raw)) return null;
+  const out = { ...DEFAULT_PARAMS };
   for (const k of Object.keys(DEFAULT_PARAMS) as Array<keyof TransportParams>) {
     const v = raw[k];
-    if (typeof v === 'number' && Number.isSafeInteger(v) && v > 0) out[k] = v;
+    if (typeof v !== 'number' || !Number.isSafeInteger(v) || v <= 0) return null;
+    out[k] = v;
   }
   return out;
 }
@@ -78,6 +82,7 @@ function unavailable(base: Partial<DetailsDecision>, reason: string, incident: D
     signedAt: null,
     serverTime: base.serverTime ?? null,
     params: DEFAULT_PARAMS,
+    excludedRoutes: [],
     incident,
     devAccepted: false,
     reason
@@ -109,7 +114,15 @@ export function decideDetails(input: DetailsDecisionInput): DetailsDecision {
     kid = d['key_id'];
     pub = d['public_key'] as string;
   }
-  const params = st === 'secure' ? readParams(d['params']) : DEFAULT_PARAMS;
+  let params: TransportParams = DEFAULT_PARAMS;
+  let excludedRoutes: string[] = [];
+  if (st === 'secure') {
+    const p = readParams(d['params']);
+    const ex = d['excluded_routes'];
+    if (!p || !Array.isArray(ex) || !ex.every((x) => typeof x === 'string')) return unavailable({ state: st, serverTime }, 'malformed params or excluded_routes');
+    params = p;
+    excludedRoutes = [...(ex as string[])];
+  }
   const accepted = (verified: boolean, signingKeyId: string, signedAt: number | null, devAccepted: boolean): DetailsDecision => ({
     outcome: outcomeOf(st),
     verified,
@@ -120,6 +133,7 @@ export function decideDetails(input: DetailsDecisionInput): DetailsDecision {
     signedAt,
     serverTime,
     params,
+    excludedRoutes,
     incident: null,
     devAccepted,
     reason: verified ? 'verified' : 'dev mode'
@@ -138,7 +152,7 @@ export function decideDetails(input: DetailsDecisionInput): DetailsDecision {
   }
   const bad = (reason: string) => unavailable({ state: st, serverTime }, reason, 'details_signature');
   if (!isPlainObject(statement)) return bad('statement not an object');
-  const fields = ['state', 'key_id', 'public_key', 'signed_at', 'audience', 'signing_key_id', 'signature'] as const;
+  const fields = ['state', 'key_id', 'public_key', 'signed_at', 'audience', 'params', 'exclusions', 'signing_key_id', 'signature'] as const;
   for (const f of fields) if (typeof statement[f] !== 'string') return bad(`statement.${f} not a string`);
   const s = statement as Record<(typeof fields)[number], string>;
   if (s.audience !== audience) return bad('audience');
@@ -149,10 +163,16 @@ export function decideDetails(input: DetailsDecisionInput): DetailsDecision {
   if (Math.abs(now - signedAt) > window) return bad('signed_at outside window');
   if (st === 'secure') {
     if (s.key_id !== kid || s.public_key !== pub) return bad('transport key differs');
-  } else if (s.key_id !== '' || s.public_key !== '') {
+    if (s.params !== paramsString(params)) return bad('params differ');
+    if (s.exclusions !== exclusionsDigest(excludedRoutes)) return bad('exclusions differ');
+  } else if (s.key_id !== '' || s.public_key !== '' || s.params !== '' || s.exclusions !== '') {
     return bad('key fields not empty');
   }
-  const signer = verifyWithPinned(detailsMessage(s.state, s.key_id, s.public_key, s.signed_at, s.audience), s.signature, pinnedKeys);
+  const signer = verifyWithPinned(
+    detailsMessage(s.state, s.key_id, s.public_key, s.signed_at, s.audience, s.params, s.exclusions),
+    s.signature,
+    pinnedKeys
+  );
   if (!signer) return bad('signature');
   const signerId = keyId(signer);
   if (s.signing_key_id !== signerId) return bad('statement signing_key_id');

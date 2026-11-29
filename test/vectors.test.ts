@@ -40,16 +40,22 @@ import {
   blockNonce,
   normalizePath,
   segmentBounds,
-  checkManifest
+  checkManifest,
+  paramsString,
+  exclusionsDigest,
+  plainAllowed,
+  compilePattern,
+  matchPattern,
+  clientIp
 } from '../src/core/index.js';
-import { VECTOR_FILES, b64, hex, loadVector, pattern, unb64, unhex } from './helpers/vectors.js';
+import { VECTOR_FILES, b64, hex, loadVector, pattern, specRoot, unb64, unhex } from './helpers/vectors.js';
 
 const sha = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
 const require = createRequire(import.meta.url);
 
 describe('vector files', () => {
   it('covers every file shipped in sealcomms-spec/vectors', () => {
-    const dir = join(dirname(require.resolve('@santosalan/sealcomms-spec/package.json')), 'vectors');
+    const dir = join(specRoot, 'vectors');
     const files = readdirSync(dir).filter((f) => f.endsWith('.json')).sort();
     expect(files).toEqual([...VECTOR_FILES].sort());
     for (const f of VECTOR_FILES) {
@@ -100,7 +106,9 @@ describe('minute.json (6.7)', () => {
       expect(minuteId(c.timestamp)).toBe(c.minute);
       expect(formatTime(c.timestamp)).toBe(c.time);
       expect(parseTime(c.time)).toBe(c.timestamp);
-      expect(hex(minuteKey(unhex(v.binding_hex), c.minute))).toBe(c.minute_key_hex);
+      expect(hex(minuteKey(unhex(v.binding_hex), c.minute, 'req'))).toBe(c.request_minute_key_hex);
+      expect(hex(minuteKey(unhex(v.binding_hex), c.minute, 'res'))).toBe(c.response_minute_key_hex);
+      expect(c.request_minute_key_hex).not.toBe(c.response_minute_key_hex);
     });
   }
 });
@@ -132,7 +140,14 @@ describe('details.json (5.1, 6.5)', () => {
   for (const c of v.cases) {
     it(c.name, () => {
       const s = c.response.sealcomms.statement;
-      const msg = detailsMessage(s.state, s.key_id, s.public_key, s.signed_at, s.audience);
+      const msg = detailsMessage(s.state, s.key_id, s.public_key, s.signed_at, s.audience, s.params, s.exclusions);
+      const top = c.response.sealcomms;
+      if (s.state === 'secure') {
+        expect(paramsString(top.params)).toBe(s.params);
+        expect(exclusionsDigest(top.excluded_routes)).toBe(s.exclusions);
+      } else {
+        expect([s.params, s.exclusions]).toEqual(['', '']);
+      }
       expect(msg).toBe(c.message);
       expect(hex(new TextEncoder().encode(msg))).toBe(c.message_hex);
       const sk = unb64(c.signing_secret_key_b64);
@@ -193,6 +208,7 @@ describe('response-envelope.json (6.9)', () => {
         method: c.request_method,
         path: c.request_path,
         status: c.status,
+        headers: c.headers,
         file: c.file,
         data: JSON.parse(c.data_json)
       };
@@ -209,6 +225,7 @@ describe('response-envelope.json (6.9)', () => {
       expect(opened.ok).toBe(true);
       if (opened.ok) {
         expect(opened.status).toBe(c.status);
+        expect(opened.headers).toEqual(c.headers ?? {});
         expect(opened.data).toEqual(JSON.parse(c.data_json));
         expect(hex(opened.minuteKey)).toBe(c.minute_key_hex);
       }
@@ -292,12 +309,36 @@ describe('query.json (7.3)', () => {
   }
 });
 
+describe('route-patterns.json (4.6)', () => {
+  const v = loadVector('route-patterns.json');
+  for (const c of v.cases) {
+    it(`${c.pattern} ~ ${c.subject_type} ${c.subject}`, () => {
+      expect(matchPattern(compilePattern(c.pattern), c.subject_type, c.subject) !== null).toBe(c.match);
+    });
+  }
+  for (const p of v.invalid) {
+    it(`invalid ${JSON.stringify(p)}`, () => {
+      expect(() => compilePattern(p)).toThrow();
+    });
+  }
+});
+
+describe('client-ip.json (13.3)', () => {
+  const v = loadVector('client-ip.json');
+  for (const c of v.cases) {
+    it(c.name, () => {
+      const r = clientIp({ peer: c.peer, xForwardedFor: c.x_forwarded_for, trustedProxies: c.trusted_proxies });
+      expect(r && { client_ip: r.clientIp, rate_key: r.rateKey }).toEqual(c.expect);
+    });
+  }
+});
+
 describe('negative.json', () => {
   const v = loadVector('negative.json');
   const byKind = (k: string) => v.cases.filter((c: { kind: string }) => c.kind === k);
 
   it('only contains known kinds', () => {
-    const known = ['open_request', 'open_response', 'verify_handshake', 'binding', 'details_decision', 'open_blocks', 'state_change', 'segment_bounds', 'manifest_check'];
+    const known = ['open_request', 'open_response', 'verify_handshake', 'binding', 'details_decision', 'open_blocks', 'state_change', 'segment_bounds', 'manifest_check', 'plain_allowed'];
     for (const c of v.cases) expect(known).toContain(c.kind);
     expect(Object.keys(v.kinds).sort()).toEqual([...known].sort());
   });
@@ -318,6 +359,8 @@ describe('negative.json', () => {
             query: c.request.query,
             headers: c.request.headers,
             bffSecrets: c.bff_secrets,
+            bffRoutes: c.bff_routes,
+            sessionBffClient: c.session_bff_client,
             requireRouteSignature: c.require_route_signature === true,
             now: c.now
           });
@@ -392,6 +435,14 @@ describe('negative.json', () => {
     for (const c of byKind('state_change')) {
       it(c.name, () => {
         expect({ ends_session: isStateChange(c.snapshot, c.current) }).toEqual(c.expect);
+      });
+    }
+  });
+
+  describe('plain_allowed (8.5)', () => {
+    for (const c of byKind('plain_allowed')) {
+      it(c.name, () => {
+        expect({ allowed: plainAllowed({ local: c.local, published: c.published, path: c.path }) }).toEqual(c.expect);
       });
     }
   });

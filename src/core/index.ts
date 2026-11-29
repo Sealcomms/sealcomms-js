@@ -8,3 +8,6 @@ export * from './details.js';
 export * from './errors.js';
 export * from './http.js';
 export * from './server.js';
+export * from './json.js';
+export * from './patterns.js';
+export * from './clientip.js';
