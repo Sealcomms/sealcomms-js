@@ -2,7 +2,7 @@
 
 JavaScript/TypeScript implementation of **Sealcomms** (`sealcomms-v1`): end-to-end encrypted transport between a browser, an optional BFF and an API, built on libsodium-compatible primitives (X25519, XSalsa20-Poly1305, Ed25519, BLAKE2b) through `tweetnacl` and `@noble/hashes`.
 
-The protocol is specified in [`@santosalan/sealcomms-spec`](../sealcomms-spec) (`SPEC.md`). This package follows it (draft 1.2.0) and is tested against every vector file of the spec. Points where the spec was ambiguous are listed in [SPEC-FEEDBACK.md](SPEC-FEEDBACK.md).
+The protocol is specified in [`@santosalan/sealcomms-spec`](../sealcomms-spec) (`SPEC.md`). This package follows it (draft 1.3.0) and is tested against every vector file of the spec. Points where the spec was ambiguous are listed in [SPEC-FEEDBACK.md](SPEC-FEEDBACK.md).
 
 | Import | What it is |
 | --- | --- |
@@ -17,6 +17,8 @@ ESM and CommonJS builds are included. The only runtime dependencies are `tweetna
 
 ```bash
 npm install @santosalan/sealcomms
+# or straight from git: the `prepare` script builds dist/ on install
+npm install github:Sealcomms/sealcomms-js
 ```
 
 ## Browser usage
@@ -26,10 +28,10 @@ import { createSealcommsClient, createSecureFetch, registerDownloadWorker, isSea
 
 const sealcomms = createSealcommsClient({
   apiBase: 'https://app.example.com/api',
-  pinnedSigningKeys: import.meta.env.VITE_SEALCOMMS_PINNED_KEYS, // "base64A,base64B"
+  pinnedSigningKeys: import.meta.env.VITE_SEALCOMMS_PINNED_KEYS, // inlined at build time: "base64A,base64B"
   handshakeRoutes: ['/v1/auth/login', '/v1/auth/password/reset'],
   loginRoutes: ['/v1/auth/login'],
-  excludedRoutes: ['/v1/webhooks/*'],
+  excludedRoutes: ['/v1/public/**'], // sent in plain only if the server also publishes it
   sessionHeaders: () => ({ authorization: `Bearer ${auth.token}` }),
   notify: (key, text) => toast.show(text),
   translate: (key) => i18n.t(key),
@@ -87,13 +89,14 @@ Pass `audience` (the public `host[:port]` of the endpoint), an absolute `apiBase
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `apiBase` | — (required) | Base URL the browser calls (API or BFF). Relative values resolve against `location.origin`. |
-| `pinnedSigningKeys` | none | Comma-separated string or array of base64 Ed25519 public keys (32 bytes). Invalid entries are ignored. Any pinned key is trusted. |
+| `pinnedSigningKeys` | none | Comma-separated string or array of base64 Ed25519 public keys (32 bytes). Invalid entries are ignored. Any pinned key is trusted. **A build-time constant** (2.4): inline it into the bundle, never read it from run-time configuration. |
+| `runtimePinnedSigningKeys`, `allowRuntimePins` | none, `false` | Run-time pins, used only with `allowRuntimePins: true` (a warning is logged). This voids the BFF-compromise guarantee of 2.4. |
 | `bindingStorage` | `'auto'` | `'auto'`, `'wrapped'` or `'plain'` (see the security notes). |
 | `dev` | `false` | Without pinned keys, accept unsigned answers and handshakes with a warning. Without pins and without `dev`, the client stays `UNAVAILABLE`. |
 | `endpoints` | `/sealcomms/details`, `/sealcomms/handshake`, `/sealcomms/client-incidents`, `/sealcomms/incidents` | Endpoint paths relative to `apiBase` (`details`, `handshake`, `clientIncidents`, `incidents`). |
-| `handshakeRoutes` | `[]` | Globs (`*`) of routes that consume a handshake. |
+| `handshakeRoutes` | `[]` | Path patterns (4.6) of routes that consume a handshake. |
 | `loginRoutes` | `handshakeRoutes` | Handshake routes whose 2xx answer creates a session (the binding is stored). |
-| `excludedRoutes` | `[]` | Globs of routes outside the mechanism; must match the server. |
+| `excludedRoutes` | `[]` | Path patterns of routes outside the mechanism. A route goes out in plain only if it also matches the server's signed `excluded_routes`; otherwise it is refused locally (`exclusion_not_published`). |
 | `audience` | `location.host` | `host[:port]` the server signs for (required outside browsers). |
 | `fetch` | `globalThis.fetch` | Underlying fetch. |
 | `storage` | `localStorage` | Web Storage-like adapter (`getItem` / `setItem` / `removeItem`, sync or async) in the same scope as the session token. |
@@ -110,8 +113,11 @@ Pass `audience` (the public `host[:port]` of the endpoint), an absolute `apiBase
 | `logger` | `console` | `warn` is used for dev mode and unusable records. Nothing secret is ever logged. |
 | `autoRefresh` | `true` | Timers: refresh after 300 s, retry after 3 s while unavailable. |
 | `now` | `Date.now` | Clock in milliseconds. |
-| `allowNestedSealed` | `false` | Also open sealed objects one level down (8.5 step 5). |
 | `largeDownloadBytes` | 500 MB | Size from which an in-memory download first shows `sealcomms.download_unsupported`. |
+
+Route lists use the pattern language of 4.6. Every pattern starts with `/` (client lists are path patterns only). `*` matches one segment, `**` matches zero or more, and the rest is literal. Patterns are matched against the full browser path and against the path relative to `apiBase`. Invalid patterns throw at construction.
+
+Responses: the application sees the envelope status and **only the sealed headers** (the server's `response_headers` allowlist), never wire headers. HEAD on protected routes is refused locally (`unsupported_method`).
 
 Message keys: `sealcomms.unavailable`, `sealcomms.clock`, `sealcomms.session_ended`, `sealcomms.state_changed`, `sealcomms.throttled`, `sealcomms.file`, `sealcomms.download_unsupported`, `sealcomms.generic`, `sealcomms.close`. `messageKeyFor(code)` maps error codes to them.
 
@@ -196,6 +202,8 @@ Lower-level pieces, for BFFs that build API calls themselves:
 - `extractNonce(headers, body)`: nonce from the proof header, the JSON `request` or the multipart `x-sealcomms-nonce`.
 - `prepareApiHeaders({ signer, browserMethod, browserUrl, apiMethod, apiUrl, headers, body, forwarded })`: strips browser route headers and hop-by-hop headers, signs, and sets `x-forwarded-host/proto/for`. Returns `503 misconfigured` for sealed requests without a valid secret. It returns `400 invalid_payload` for an undecodable sealed carrier, including a multipart request without `x-sealcomms-nonce`. Pass `excluded: true` (or `excluded: (url, method) => boolean` to `forwardRequest`) for routes outside the mechanism. Forwarded host and proto lists use their first entry.
 - `routeOf(method, path)`, `stripRouteHeaders`, `forwardedFrom`, `applyForwarded`, `forwardResponse`, `misconfiguredResponse`.
+
+**Forwarded headers.** The BFF does **not** trust incoming `x-forwarded-*` by default. Pass `trust: { trustForwardedHeaders: true, trustedProxies: ['10.0.0.0/8'], peer }` to `forwardRequest` / `proxyMechanismEndpoint`, where `peer` is the socket address (e.g. `req.socket.remoteAddress`). Only then are the front proxy's host, proto and `x-forwarded-for` chain used, with the first entry of host/proto lists. The peer is always appended to `x-forwarded-for`, and an untrusted chain is never copied. Without trust, the host and scheme are the BFF's own view of the request URL.
 
 The BFF never opens payloads and never logs them. Keep your own access logs free of `x-sealcomms-proof` and request bodies.
 

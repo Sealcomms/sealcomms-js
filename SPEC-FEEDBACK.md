@@ -133,3 +133,12 @@ The first verified `secure` statement after a page load sets the clock offset ev
 - NOTES 1 lists the sub-paths `/core`, `/client`, `/bff` and `/sw`. This package exports the client at the root and at `/client`, plus `/core`, `/bff`, and `/service-worker` (with `/sw` as an alias).
 - NOTES 1 mentions uploads through a Web Worker. Uploads are sealed on the main thread in 1 MiB slices; the wire format is unaffected.
 - The `downgrade_attempt` check before a plain login (8.4) cannot trigger with pinned keys, because a `PLAIN` state is only reached through a verified statement. The guard is kept.
+
+## Draft 1.3.0 notes
+
+Implementation readings taken for 1.3.0 (no blocking issues):
+
+- **`bff_routes` for a client without an entry (7.3.1).** The text says both that a client with no entry is allowed nothing, and that outside production a client without any entry is allowed everything. The core `checkRoute` reads it as follows: when `bffRoutes` is passed, a missing or empty entry allows nothing; when `bffRoutes` is omitted, every route is allowed. The host decides by passing it or not.
+- **Matching published exclusions.** `excluded_routes` from the details answer is matched against the full browser path only. The local `excludedRoutes` are matched against the full path and against the path relative to `apiBase`.
+- **Envelope status 100–199.** The spec allows it, but a fetch `Response` cannot carry it, so the client treats it as `response_invalid`.
+- **The refused-exclusion code.** The spec gives only the message (`generic`). The client uses `exclusion_not_published` as the local code.
