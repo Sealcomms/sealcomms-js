@@ -1,4 +1,5 @@
 import { readdirSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import nacl from 'tweetnacl';
@@ -54,6 +55,7 @@ import {
   handshakeBuckets,
   handshakeBucketLimit
 } from '../src/core/index.js';
+import { prepareBody } from '../src/client/body.js';
 import { VECTOR_FILES, b64, hex, loadVector, pattern, specRoot, unb64, unhex } from './helpers/vectors.js';
 
 const sha = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
@@ -69,6 +71,21 @@ describe('vector files', () => {
       expect(v.spec).toBe('sealcomms-v1');
       expect(v.file).toBe(f);
     }
+  });
+});
+
+describe('spec pin (N5)', () => {
+  it('runs against the sealcomms-spec commit pinned in package.json', () => {
+    const pinned = (require('../package.json') as { sealcomms: { specCommit: string } }).sealcomms.specCommit;
+    expect(pinned).toMatch(/^[0-9a-f]{40}$/);
+    if (process.env['SEALCOMMS_SPEC_DIR'] && process.env['SEALCOMMS_SPEC_UNPINNED'] === '1') return;
+    let head: string;
+    try {
+      head = execFileSync('git', ['-C', specRoot, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    } catch {
+      return; // not a git checkout (e.g. an installed package): nothing to compare
+    }
+    expect(head).toBe(pinned);
   });
 });
 
@@ -382,7 +399,7 @@ describe('negative.json', () => {
   const byKind = (k: string) => v.cases.filter((c: { kind: string }) => c.kind === k);
 
   it('only contains known kinds', () => {
-    const known = ['open_request', 'open_response', 'verify_handshake', 'binding', 'details_decision', 'open_blocks', 'state_change', 'segment_bounds', 'manifest_check', 'plain_allowed', 'exclusions_cover'];
+    const known = ['open_request', 'open_response', 'verify_handshake', 'binding', 'details_decision', 'open_blocks', 'state_change', 'segment_bounds', 'manifest_check', 'plain_allowed', 'exclusions_cover', 'body_carrier'];
     for (const c of v.cases) expect(known).toContain(c.kind);
     expect(Object.keys(v.kinds).sort()).toEqual([...known].sort());
   });
@@ -479,6 +496,23 @@ describe('negative.json', () => {
     for (const c of byKind('state_change')) {
       it(c.name, () => {
         expect({ ends_session: isStateChange(c.snapshot, c.current) }).toEqual(c.expect);
+      });
+    }
+  });
+
+  describe('body_carrier (8.5)', () => {
+    for (const c of byKind('body_carrier')) {
+      it(c.name, async () => {
+        const headers = new Headers(c.content_type ? { 'content-type': c.content_type } : {});
+        let got: Record<string, unknown>;
+        try {
+          const p = await prepareBody('POST', c.body, headers);
+          got = p.kind === 'raw' ? { carrier: 'raw', type: p.type } : { carrier: 'data', data: JSON.parse(JSON.stringify(p.data)) };
+        } catch (e) {
+          expect((e as { code?: string }).code).toBe('invalid_body');
+          got = { carrier: 'refuse' };
+        }
+        expect(got).toEqual(c.expect);
       });
     }
   });

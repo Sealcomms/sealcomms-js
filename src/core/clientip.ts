@@ -179,7 +179,7 @@ function masked(ip: Uint8Array, bits: number): Uint8Array {
 }
 
 export const HANDSHAKE_PREFIXES = { v4: [32, 24], v6: [64, 56, 48] } as const;
-export const DEFAULT_HANDSHAKE_SHARES = { v4: { 32: 2, 24: 10 }, v6: { 64: 2, 56: 10, 48: 25 } } as const;
+export const DEFAULT_HANDSHAKE_SHARES = { v4: { 32: 2, 24: 10 }, v6: { 64: 2, 56: 10, 48: 10 } } as const;
 
 /** Prefix bucket keys of a client address for the handshake cap (5.2), e.g. `v4/24:203.0.113.0`. */
 export function handshakeBuckets(address: string): string[] | null {
