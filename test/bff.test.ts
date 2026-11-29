@@ -5,6 +5,7 @@ import {
   extractNonce,
   forwardRequest,
   forwardResponse,
+  forwardedFrom,
   misconfiguredResponse,
   prepareApiHeaders,
   proxyMechanismEndpoint,
@@ -71,7 +72,6 @@ describe('nonce extraction (10.2)', () => {
   it('finds no nonce on plain or excluded requests', () => {
     expect(extractNonce(new Headers())).toEqual({ kind: 'none' });
     expect(extractNonce(new Headers({ 'content-type': 'application/json' }), '{"code":"x"}')).toEqual({ kind: 'none' });
-    expect(extractNonce(new Headers({ 'content-type': 'multipart/form-data; boundary=x' }))).toEqual({ kind: 'none' });
     expect(extractNonce(new Headers({ 'content-type': 'application/json' }), 'not json')).toEqual({ kind: 'none' });
   });
 
@@ -80,6 +80,7 @@ describe('nonce extraction (10.2)', () => {
     expect(extractNonce(new Headers({ 'x-sealcomms-proof': toBase64(new Uint8Array(30)) }))).toEqual({ kind: 'invalid', carrier: 'proof' });
     expect(extractNonce(new Headers({ 'content-type': 'application/json' }), '{"request":"AAAA"}')).toEqual({ kind: 'invalid', carrier: 'json' });
     expect(extractNonce(new Headers({ 'content-type': 'multipart/form-data', 'x-sealcomms-nonce': toBase64(new Uint8Array(23)) }))).toEqual({ kind: 'invalid', carrier: 'multipart' });
+    expect(extractNonce(new Headers({ 'content-type': 'multipart/form-data; boundary=x' }))).toEqual({ kind: 'invalid', carrier: 'multipart' });
   });
 });
 
@@ -143,6 +144,22 @@ describe('API header preparation (10.3, 10.5, 10.7)', () => {
     expect(body.sealcomms_error.server_time).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
     // Plain/excluded requests still pass.
     expect(prepareApiHeaders({ signer: bad, browserMethod: 'GET', browserUrl: '/bff/x', apiUrl: 'http://api/x', headers: new Headers() }).ok).toBe(true);
+  });
+
+  it('forwards excluded routes without nonce lookup, even multipart without a nonce header', () => {
+    const headers = new Headers({ 'content-type': 'multipart/form-data; boundary=x', 'x-sealcomms-route': 'GET /x' });
+    expect(prepareApiHeaders({ signer, browserMethod: 'POST', browserUrl: '/bff/up', apiUrl: 'http://a/up', headers }).ok).toBe(false);
+    const r = prepareApiHeaders({ signer, browserMethod: 'POST', browserUrl: '/bff/up', apiUrl: 'http://a/up', headers, excluded: true });
+    expect(r.ok && r.signed).toBe(false);
+    expect(r.ok && r.headers.get('x-sealcomms-route')).toBeNull();
+  });
+
+  it('uses the first entry of forwarded host and proto lists', () => {
+    const req = new Request('http://bff.internal/x', { headers: { 'x-forwarded-host': 'app.example.test:8443, proxy.internal', 'x-forwarded-proto': 'https,http', 'x-forwarded-for': '203.0.113.9, 10.0.0.1' } });
+    expect(forwardedFrom(req)).toEqual({ host: 'app.example.test:8443', proto: 'https', for: '203.0.113.9, 10.0.0.1' });
+    const r = prepareApiHeaders({ signer, browserMethod: 'GET', browserUrl: '/b', apiUrl: 'http://a/b', headers: new Headers(), forwarded: { host: 'a.test, b.test', proto: ' https , http' } });
+    expect(r.ok && r.headers.get('x-forwarded-host')).toBe('a.test');
+    expect(r.ok && r.headers.get('x-forwarded-proto')).toBe('https');
   });
 
   it('answers 400 invalid_payload for an undecodable sealed carrier', () => {

@@ -93,6 +93,8 @@ function nonceOfPayload(p: unknown): string | null {
  * `body` is the raw JSON body text or bytes (only needed for JSON carriers).
  */
 export function extractNonce(headers: Headers, body?: string | Uint8Array | ArrayBuffer | null): NonceResult {
+  // Note: a multipart request without `x-sealcomms-nonce` is an undecodable sealed carrier (10.2);
+  // excluded multipart routes must be marked `excluded` in prepareApiHeaders / forwardRequest.
   const proof = headers.get('x-sealcomms-proof');
   if (proof !== null) {
     const n = nonceOfPayload(proof.trim());
@@ -101,7 +103,7 @@ export function extractNonce(headers: Headers, body?: string | Uint8Array | Arra
   const ct = (headers.get('content-type') ?? '').toLowerCase();
   if (ct.startsWith('multipart/form-data')) {
     const h = headers.get('x-sealcomms-nonce');
-    if (h === null) return { kind: 'none' };
+    if (h === null) return { kind: 'invalid', carrier: 'multipart' };
     const raw = fromBase64(h.trim());
     return raw && raw.length === NONCE_BYTES ? { kind: 'nonce', nonceB64: toBase64(raw) } : { kind: 'invalid', carrier: 'multipart' };
   }
@@ -146,17 +148,26 @@ export interface ForwardedInfo {
 export function forwardedFrom(request: Request, explicit: ForwardedInfo = {}): ForwardedInfo {
   const url = new URL(request.url);
   const out: ForwardedInfo = {
-    host: explicit.host ?? request.headers.get('x-forwarded-host') ?? request.headers.get('host') ?? url.host,
-    proto: explicit.proto ?? request.headers.get('x-forwarded-proto') ?? url.protocol.replace(/:$/, '')
+    host: explicit.host ?? firstEntry(request.headers.get('x-forwarded-host')) ?? request.headers.get('host') ?? url.host,
+    proto: explicit.proto ?? firstEntry(request.headers.get('x-forwarded-proto')) ?? url.protocol.replace(/:$/, '')
   };
   const f = explicit.for ?? request.headers.get('x-forwarded-for');
   if (f) out.for = f;
   return out;
 }
 
+/** First entry of a comma-separated forwarded list (13.3), or null when empty. */
+export function firstEntry(value: string | null | undefined): string | null {
+  if (value === null || value === undefined) return null;
+  const first = value.split(',')[0]!.trim();
+  return first === '' ? null : first;
+}
+
 export function applyForwarded(headers: Headers, f: ForwardedInfo): Headers {
-  if (f.host) headers.set('x-forwarded-host', f.host);
-  if (f.proto) headers.set('x-forwarded-proto', f.proto);
+  const host = firstEntry(f.host);
+  const proto = firstEntry(f.proto);
+  if (host) headers.set('x-forwarded-host', host);
+  if (proto) headers.set('x-forwarded-proto', proto);
   if (f.for) headers.set('x-forwarded-for', f.for);
   return headers;
 }
@@ -175,6 +186,8 @@ export interface PrepareInput {
   body?: string | Uint8Array | ArrayBuffer | null;
   forwarded?: ForwardedInfo;
   now?: number;
+  /** The route is excluded from the mechanism: no nonce is looked for and no route headers are added. */
+  excluded?: boolean;
 }
 
 export type PrepareResult = { ok: true; headers: Headers; signed: boolean } | { ok: false; response: Response };
@@ -188,6 +201,7 @@ export function prepareApiHeaders(input: PrepareInput): PrepareResult {
   stripRouteHeaders(headers);
   for (const h of HOP_BY_HOP) headers.delete(h);
   if (input.forwarded) applyForwarded(headers, input.forwarded);
+  if (input.excluded) return { ok: true, headers, signed: false };
   const nonce = extractNonce(input.headers, input.body);
   if (nonce.kind === 'invalid') return { ok: false, response: mechanismErrorResponse('invalid_payload') };
   if (nonce.kind === 'none') return { ok: true, headers, signed: false };
@@ -229,6 +243,8 @@ export interface ForwardOptions {
   transformHeaders?: (headers: Headers, request: Request) => void | Promise<void>;
   /** Set `cache-control: no-store` on the answer (always on for `proxyMechanismEndpoint`). */
   noStore?: boolean;
+  /** Routes outside the mechanism (forwarded without nonce lookup or route headers). */
+  excluded?: boolean | ((browserUrl: URL, method: string) => boolean);
 }
 
 /** Forwards a browser request to the API following section 10. */
@@ -258,7 +274,8 @@ export async function forwardRequest(request: Request, options: ForwardOptions):
     apiUrl,
     headers: request.headers,
     body: jsonBody,
-    forwarded: options.forwarded ?? forwardedFrom(request)
+    forwarded: options.forwarded ?? forwardedFrom(request),
+    excluded: typeof options.excluded === 'function' ? options.excluded(browserUrl, method) : options.excluded === true
   });
   if (!prepared.ok) {
     if (body instanceof ReadableStream) await body.cancel().catch(() => undefined);
