@@ -41,7 +41,7 @@ export function harness(overrides: Partial<SealcommsClientOptions> = {}, server 
       token.value = null;
     },
     logger: { warn: () => undefined },
-    sessionHeaders: () => (token.value ? { authorization: `Bearer ${token.value}` } : {}),
+    sessionHeaders: (): Record<string, string> => (token.value ? { authorization: `Bearer ${token.value}` } : {}),
     ...overrides
   });
   const auth = (): Record<string, string> => (token.value ? { authorization: `Bearer ${token.value}` } : {});
