@@ -2,7 +2,7 @@
 
 JavaScript/TypeScript implementation of **Sealcomms** (`sealcomms-v1`): end-to-end encrypted transport between a browser, an optional BFF and an API, built on libsodium-compatible primitives (X25519, XSalsa20-Poly1305, Ed25519, BLAKE2b) through `tweetnacl` and `@noble/hashes`.
 
-The protocol is specified in [`@santosalan/sealcomms-spec`](../sealcomms-spec) (`SPEC.md`). This package follows it (draft 1.4.0) and is tested against every vector file of the spec. Points where the spec was ambiguous are listed in [SPEC-FEEDBACK.md](SPEC-FEEDBACK.md).
+The protocol is specified in [`@santosalan/sealcomms-spec`](../sealcomms-spec) (`SPEC.md`). This package follows it (draft 1.4.1) and is tested against every vector file of the spec. Points where the spec was ambiguous are listed in [SPEC-FEEDBACK.md](SPEC-FEEDBACK.md).
 
 | Import | What it is |
 | --- | --- |
@@ -126,9 +126,11 @@ Route lists use the pattern language of 4.6. Every pattern starts with `/` (clie
 - A path over the limits is refused locally (`route_too_long`) before any exclusion matching, so it is never sent in plain.
 - A query whose names break the grammar of 7.3 (`.`, spaces, unbalanced brackets) is refused locally (`invalid_query`).
 
-Bodies (L9):
-- Only bodies declared as JSON (`application/json`, `*/*+json`) or plain objects go into the envelope `data`.
-- Any other content type (a `text/plain` string, `Blob`, `ArrayBuffer`, `URLSearchParams`) is sent as a raw sealed body with its `type`.
+Bodies (8.5, R1):
+- JSON bodies (`application/json`, `*/*+json`) and plain objects go into the envelope `data`. A declared JSON string must parse as strict JSON, or the request is refused locally (`invalid_body`).
+- Form-encoded bodies (`application/x-www-form-urlencoded` strings and `URLSearchParams`) are parsed with the bracket grammar into `data`. A field name outside the grammar is refused (`invalid_body`).
+- A string without a content type is `data` only if it is strict JSON; otherwise it is refused (`invalid_body`).
+- Only explicit other types (`text/plain`, `text/csv`, `application/octet-stream`, …) and `Blob`/`ArrayBuffer` values are raw sealed bodies with their `type`.
 - `FormData` with files is multipart; without files its fields become `data`.
 - Form field names whose bracket segments include `__proto__`, `constructor` or `prototype` are refused locally (`forbidden_field`, with the `sealcomms.generic` notice). Nested form objects have a null prototype.
 
@@ -241,6 +243,9 @@ The BFF never opens payloads and never logs them. Keep your own access logs free
 - The clock moves from a verified statement's `signed_at` only when it is within 300 s of the local clock, and never backwards.
 
 ## Development
+
+The tests run against the `sealcomms-spec` commit pinned in `package.json` (`sealcomms.specCommit`). They use the `SEALCOMMS_SPEC_DIR` checkout or a `../sealcomms-spec` checkout, and a test fails if that checkout's HEAD differs from the pin. Set `SEALCOMMS_SPEC_UNPINNED=1` together with `SEALCOMMS_SPEC_DIR` to run against another revision on purpose.
+
 
 ```bash
 npm install

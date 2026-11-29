@@ -145,7 +145,12 @@ Implementation readings taken for 1.3.0 (no blocking issues):
 
 ## Draft 1.4.0 notes
 
-- **L9 and form encodings.** `URLSearchParams` and `application/x-www-form-urlencoded` strings are non-JSON content types, so they are sent as raw sealed bodies with their type. `FormData` without files keeps its fields as `data` (9.3). An object body with a non-JSON content type is refused locally. A string without a content type is raw `text/plain;charset=utf-8`, which is what `fetch` itself would send.
+- **L9 and form encodings.** Superseded by 1.4.1 (R1): form bodies are `data`, untyped strings must be strict JSON, and only explicit other types are raw.
 - **N7.** "Server-side" is detected as "no `window` or no `document`", and the `serverSide` option overrides it. In browsers the build-time `publishedExclusions`, when given, is an extra condition on top of the verified list.
 - **M4 without a known peer.** A standard `Request` does not carry the socket peer. The helpers send it when `trust.peer` is given, and log a one-time warning when it is not.
 - **L8 sweep.** The age limit for orphaned keys is the `wrapKeyMaxAgeMs` option (default 30 days), because the library does not know the host's session lifetime.
+
+## Draft 1.4.1 notes
+
+- **R1.** Implemented as specified. A refused body uses the local code `invalid_body` with the `sealcomms.generic` notice. `URLSearchParams` with an explicit non-form content type is refused.
+- **N5.** The spec commit `90248a0` is not on `github:Sealcomms/sealcomms-spec` yet (its `main` is at `0fbe722`), so a git `devDependency` would not install. The SHA is pinned in `package.json` (`sealcomms.specCommit`) and checked by the test suite against the local checkout. Switch to `"@santosalan/sealcomms-spec": "github:Sealcomms/sealcomms-spec#<sha>"` once it is pushed.

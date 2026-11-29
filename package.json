@@ -1,6 +1,6 @@
 {
   "name": "@santosalan/sealcomms",
-  "version": "1.0.0-beta.2",
+  "version": "1.0.0-beta.3",
   "description": "Sealcomms (sealcomms-v1) for JavaScript: browser client, download service worker and BFF helpers for end-to-end encrypted transport.",
   "license": "MIT",
   "author": "Alan Santos",
@@ -108,5 +108,9 @@
     "tsup": "^8.5.1",
     "typescript": "^5.9.3",
     "vitest": "^3.2.7"
+  },
+  "sealcomms": {
+    "specCommit": "90248a0797866ec320b7fded5e81a1961bca6492",
+    "specRepository": "github:Sealcomms/sealcomms-spec"
   }
 }
