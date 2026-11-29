@@ -2,7 +2,7 @@
 
 JavaScript/TypeScript implementation of **Sealcomms** (`sealcomms-v1`): end-to-end encrypted transport between a browser, an optional BFF and an API, built on libsodium-compatible primitives (X25519, XSalsa20-Poly1305, Ed25519, BLAKE2b) through `tweetnacl` and `@noble/hashes`.
 
-The protocol is specified in [`@santosalan/sealcomms-spec`](../sealcomms-spec) (`SPEC.md`). This package follows it and is tested against every vector file of the spec. Points where the spec was ambiguous are listed in [SPEC-FEEDBACK.md](SPEC-FEEDBACK.md).
+The protocol is specified in [`@santosalan/sealcomms-spec`](../sealcomms-spec) (`SPEC.md`). This package follows it (draft 1.2.0) and is tested against every vector file of the spec. Points where the spec was ambiguous are listed in [SPEC-FEEDBACK.md](SPEC-FEEDBACK.md).
 
 | Import | What it is |
 | --- | --- |
@@ -194,7 +194,7 @@ Lower-level pieces, for BFFs that build API calls themselves:
 
 - `createBffSigner({ clientId, secret, now })` → `{ configured, problem, clientId, sign({ route, apiMethod, apiPath, nonceB64 }) }`
 - `extractNonce(headers, body)`: nonce from the proof header, the JSON `request` or the multipart `x-sealcomms-nonce`.
-- `prepareApiHeaders({ signer, browserMethod, browserUrl, apiMethod, apiUrl, headers, body, forwarded })`: strips browser route headers and hop-by-hop headers, signs, and sets `x-forwarded-host/proto/for`. Returns `503 misconfigured` for sealed requests without a valid secret, and `400 invalid_payload` for an undecodable sealed carrier.
+- `prepareApiHeaders({ signer, browserMethod, browserUrl, apiMethod, apiUrl, headers, body, forwarded })`: strips browser route headers and hop-by-hop headers, signs, and sets `x-forwarded-host/proto/for`. Returns `503 misconfigured` for sealed requests without a valid secret. It returns `400 invalid_payload` for an undecodable sealed carrier, including a multipart request without `x-sealcomms-nonce`. Pass `excluded: true` (or `excluded: (url, method) => boolean` to `forwardRequest`) for routes outside the mechanism. Forwarded host and proto lists use their first entry.
 - `routeOf(method, path)`, `stripRouteHeaders`, `forwardedFrom`, `applyForwarded`, `forwardResponse`, `misconfiguredResponse`.
 
 The BFF never opens payloads and never logs them. Keep your own access logs free of `x-sealcomms-proof` and request bodies.
@@ -211,7 +211,8 @@ The BFF never opens payloads and never logs them. Keep your own access logs free
 - **Clear error bodies are unauthenticated.** The client acts on them only as the spec describes (one clock retry, session end on `missing_key`, notices). Clear bodies of any other shape are rejected (`response_invalid`).
 - Every response is bound to its request: rid, method, path and status are checked, and the response must fall in the ±1 minute window. Files are checked for block order, truncation, extension and size.
 - Secrets, nonces, payloads, proof headers and decrypted contents are never logged. Ephemeral secrets, shared secrets, minute keys and file keys are wiped after use (best effort in JavaScript).
-- HTTP 204/205/304 cannot carry a sealed body, so the client rejects them on protected routes (see SPEC-FEEDBACK §1).
+- Sealed JSON responses always travel as HTTP 200, and the host status inside the envelope is authoritative. The application sees the envelope status, with an empty body for 204/205/304. Any other wire status with a sealed body, and any wire 204/205/304, is `response_invalid`.
+- The clock moves from a verified statement's `signed_at` only when it is within 300 s of the local clock, and never backwards.
 
 ## Development
 
