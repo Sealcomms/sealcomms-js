@@ -22,28 +22,64 @@
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
-      "import": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
-      "require": { "types": "./dist/index.d.cts", "default": "./dist/index.cjs" }
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
     },
     "./client": {
-      "import": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
-      "require": { "types": "./dist/index.d.cts", "default": "./dist/index.cjs" }
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
     },
     "./core": {
-      "import": { "types": "./dist/core.d.ts", "default": "./dist/core.js" },
-      "require": { "types": "./dist/core.d.cts", "default": "./dist/core.cjs" }
+      "import": {
+        "types": "./dist/core.d.ts",
+        "default": "./dist/core.js"
+      },
+      "require": {
+        "types": "./dist/core.d.cts",
+        "default": "./dist/core.cjs"
+      }
     },
     "./bff": {
-      "import": { "types": "./dist/bff.d.ts", "default": "./dist/bff.js" },
-      "require": { "types": "./dist/bff.d.cts", "default": "./dist/bff.cjs" }
+      "import": {
+        "types": "./dist/bff.d.ts",
+        "default": "./dist/bff.js"
+      },
+      "require": {
+        "types": "./dist/bff.d.cts",
+        "default": "./dist/bff.cjs"
+      }
     },
     "./service-worker": {
-      "import": { "types": "./dist/service-worker.d.ts", "default": "./dist/service-worker.js" },
-      "require": { "types": "./dist/service-worker.d.cts", "default": "./dist/service-worker.cjs" }
+      "import": {
+        "types": "./dist/service-worker.d.ts",
+        "default": "./dist/service-worker.js"
+      },
+      "require": {
+        "types": "./dist/service-worker.d.cts",
+        "default": "./dist/service-worker.cjs"
+      }
     },
     "./sw": {
-      "import": { "types": "./dist/service-worker.d.ts", "default": "./dist/service-worker.js" },
-      "require": { "types": "./dist/service-worker.d.cts", "default": "./dist/service-worker.cjs" }
+      "import": {
+        "types": "./dist/service-worker.d.ts",
+        "default": "./dist/service-worker.js"
+      },
+      "require": {
+        "types": "./dist/service-worker.d.cts",
+        "default": "./dist/service-worker.cjs"
+      }
     },
     "./sealcomms-download-sw.js": "./dist/sealcomms-download-sw.js",
     "./package.json": "./package.json"
@@ -67,6 +103,7 @@
   "devDependencies": {
     "@santosalan/sealcomms-spec": "file:../sealcomms-spec",
     "@types/node": "^22.20.7",
+    "esbuild": "^0.27.7",
     "fake-indexeddb": "^6.2.8",
     "tsup": "^8.5.1",
     "typescript": "^5.9.3",
