@@ -183,6 +183,14 @@ export function forwardedFrom(request: Request, explicit: ForwardedInfo = {}, tr
   return out;
 }
 
+/**
+ * The `x-forwarded-for` value a server-side client sends for the user behind `request` (F4, 10): the
+ * trusted incoming chain with the socket peer appended, or the socket peer alone when it is not trusted.
+ */
+export function forwardedFor(request: Request, trust: ForwardedTrust): string | null {
+  return forwardedFrom(request, {}, trust).for ?? null;
+}
+
 let warnedNoPeer = false;
 
 /** Without a known socket peer the BFF cannot send `x-forwarded-for` (M4); warn once. */

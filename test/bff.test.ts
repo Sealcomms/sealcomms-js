@@ -6,6 +6,7 @@ import {
   forwardRequest,
   forwardResponse,
   forwardedFrom,
+  forwardedFor,
   misconfiguredResponse,
   prepareApiHeaders,
   proxyMechanismEndpoint,
@@ -240,6 +241,13 @@ describe('API header preparation (10.3, 10.5, 10.7)', () => {
     const t1 = performance.now();
     for (let i = 0; i < 1000; i++) prepareApiHeaders({ signer, browserMethod: 'GET', browserUrl: tooLong, apiUrl: 'http://a/b', headers: new Headers() });
     expect(performance.now() - t1).toBeLessThan(1000);
+  });
+
+  it('forwardedFor builds the SSR x-forwarded-for value (F4)', () => {
+    const req = new Request('https://app.example.test/page', { headers: { 'x-forwarded-for': '198.51.100.1' } });
+    expect(forwardedFor(req, { peer: '203.0.113.9' })).toBe('203.0.113.9');
+    expect(forwardedFor(req, { trustForwardedHeaders: true, trustedProxies: ['10.0.0.0/8'], peer: '10.0.0.2' })).toBe('198.51.100.1, 10.0.0.2');
+    expect(forwardedFor(req, {})).toBeNull();
   });
 
   it('sends the socket peer as x-forwarded-for when the peer is not trusted', () => {
