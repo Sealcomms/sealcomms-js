@@ -110,7 +110,7 @@
     "vitest": "^3.2.7"
   },
   "sealcomms": {
-    "specCommit": "cdf9a609cc973ed8fabdf55c3dc515f65d6caab8",
+    "specCommit": "2a6264aa7dbd7b99302f5aba02b078bd3b71f9c2",
     "specRepository": "github:Sealcomms/sealcomms-spec"
   }
 }
