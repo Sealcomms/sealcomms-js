@@ -38,7 +38,8 @@ export const CLIENT_ERROR_CODES = [
   'details_signature',
   'downgrade_attempt',
   'unavailable',
-  'forbidden_field'
+  'forbidden_field',
+  'invalid_body'
 ] as const;
 
 export type ServerErrorCode = (typeof SERVER_ERROR_CODES)[number];

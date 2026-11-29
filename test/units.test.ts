@@ -117,9 +117,14 @@ describe('form fields (9.3)', () => {
     expect(await prepareBody('POST', '{"a":1}', new Headers({ 'content-type': 'application/problem+json; charset=utf-8' }))).toEqual({ kind: 'json', data: { a: 1 } });
     // L9: a non-JSON content type is always a raw sealed body with that type, never JSON data.
     expect(await prepareBody('POST', '{"a":1}', new Headers({ 'content-type': 'text/plain' }))).toMatchObject({ kind: 'raw', type: 'text/plain' });
-    expect(await prepareBody('POST', '{"a":1}', new Headers())).toMatchObject({ kind: 'raw', type: 'text/plain;charset=utf-8' });
-    expect(await prepareBody('POST', new URLSearchParams('a[]=1&a[]=2'), new Headers())).toMatchObject({ kind: 'raw', type: 'application/x-www-form-urlencoded;charset=utf-8' });
-    expect(await prepareBody('POST', 'a=1', new Headers({ 'content-type': 'application/x-www-form-urlencoded' }))).toMatchObject({ kind: 'raw' });
+    // R1: untyped strings are data only when strict JSON; form bodies are parsed into data.
+    expect(await prepareBody('POST', '{"a":1}', new Headers())).toEqual({ kind: 'json', data: { a: 1 } });
+    await expect(prepareBody('POST', 'hello', new Headers())).rejects.toMatchObject({ code: 'invalid_body' });
+    expect(await prepareBody('POST', new URLSearchParams('a[]=1&a[]=2'), new Headers())).toEqual({ kind: 'json', data: { a: ['1', '2'] } });
+    expect(await prepareBody('POST', 'a=1', new Headers({ 'content-type': 'application/x-www-form-urlencoded' }))).toEqual({ kind: 'json', data: { a: '1' } });
+    expect(await prepareBody('DELETE', 'a=1', new Headers({ 'content-type': 'application/x-www-form-urlencoded' }))).toEqual({ kind: 'none', data: { a: '1' } });
+    await expect(prepareBody('POST', new URLSearchParams('a.b=1'), new Headers())).rejects.toMatchObject({ code: 'invalid_body' });
+    await expect(prepareBody('POST', new URLSearchParams('a=1'), new Headers({ 'content-type': 'text/plain' }))).rejects.toMatchObject({ code: 'invalid_body' });
     expect(await prepareBody('PUT', 'not json', new Headers({ 'content-type': 'text/csv' }))).toMatchObject({ kind: 'raw', type: 'text/csv' });
     expect(await prepareBody('PUT', new Blob(['x'], { type: 'image/png' }), new Headers())).toMatchObject({ kind: 'raw', type: 'image/png' });
     await expect(prepareBody('DELETE', 'text', new Headers({ 'content-type': 'text/plain' }))).rejects.toThrow(TypeError);
@@ -132,7 +137,8 @@ describe('form fields (9.3)', () => {
     fd.append('f', new Blob(['x']), 'x.txt');
     expect((await prepareBody('POST', fd, new Headers())).kind).toBe('multipart');
     await expect(prepareBody('DELETE', fd, new Headers())).rejects.toThrow(TypeError);
-    await expect(prepareBody('POST', '{bad', json)).rejects.toThrow(TypeError);
+    await expect(prepareBody('POST', '{bad', json)).rejects.toMatchObject({ code: 'invalid_body' });
+    await expect(prepareBody('POST', '{"a":1,"a":2}', json)).rejects.toMatchObject({ code: 'invalid_body' });
   });
 });
 

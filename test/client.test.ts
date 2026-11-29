@@ -693,6 +693,19 @@ describe('sealed requests and responses (8.5, 8.7)', () => {
     expect(({} as Record<string, unknown>)['admin']).toBeUndefined();
   });
 
+  it('sends form-encoded bodies as data and refuses untyped non-JSON strings (R1)', async () => {
+    const h = await loggedIn();
+    h.server.route('POST', '/api/v1/notes', (ctx) => ({ status: 200, json: { data: ctx.data, raw: ctx.raw !== null } }));
+    const form = await h.client.fetch('/v1/notes', { method: 'POST', headers: { ...h.auth(), 'content-type': 'application/x-www-form-urlencoded' }, body: 'title=a+b&tags[]=x' });
+    expect(await form.json()).toEqual({ data: { title: 'a b', tags: ['x'] }, raw: false });
+    const usp = await h.client.fetch('/v1/notes', { method: 'POST', headers: h.auth(), body: new URLSearchParams('n=1') });
+    expect(await usp.json()).toEqual({ data: { n: '1' }, raw: false });
+    const before = h.server.log.length;
+    await expect(h.client.fetch('/v1/notes', { method: 'POST', headers: h.auth(), body: 'hello' })).rejects.toMatchObject({ code: 'invalid_body' });
+    expect(h.notices.at(-1)).toBe('sealcomms.generic');
+    expect(h.server.log.length).toBe(before);
+  });
+
   it('sends a text/plain body as a raw sealed body, never as JSON data (L9)', async () => {
     const h = await loggedIn();
     h.server.route('POST', '/api/v1/notes', (ctx) => ({ status: 200, json: { data: ctx.data, type: ctx.rawType, raw: ctx.raw ? new TextDecoder().decode(ctx.raw) : null } }));

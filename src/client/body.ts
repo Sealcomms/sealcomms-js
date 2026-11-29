@@ -4,6 +4,8 @@ import { fileKey } from '../core/crypto.js';
 import { sealBlock, PREFIX_BYTES } from '../core/blocks.js';
 import { toBase64, wipe } from '../core/encoding.js';
 import { SealcommsError } from '../core/errors.js';
+import { parseStrictJson } from '../core/json.js';
+import { queryNameValid } from '../core/query.js';
 
 export interface FileInput {
   field: string;
@@ -20,6 +22,22 @@ export type PreparedBody =
 
 const BODYLESS = new Set(['GET', 'HEAD']);
 const JSON_TYPE = /^application\/(?:[a-z0-9!#$&^_.-]+\+)?json(?:\s*;|$)/;
+const FORM_TYPE = /^application\/x-www-form-urlencoded(?:\s*;|$)/;
+
+function invalidBody(message: string): SealcommsError {
+  return new SealcommsError('invalid_body', { message: `sealcomms: ${message}`, messageKey: 'sealcomms.generic' });
+}
+
+/** Form-encoded fields through the bracket grammar of 7.3; a name outside it is refused. */
+function formData(params: URLSearchParams): Record<string, unknown> {
+  const enc = new TextEncoder();
+  const entries: Array<[string, string]> = [];
+  for (const [k, v] of params) {
+    if (!queryNameValid(enc.encode(k))) throw invalidBody(`form field name ${JSON.stringify(k)} is outside the grammar`);
+    entries.push([k, v]);
+  }
+  return formToObject(entries);
+}
 
 const FORBIDDEN_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -114,22 +132,28 @@ export async function prepareBody(method: string, body: unknown, headers: Header
   if (body === undefined || body === null) return { kind: isDelete ? 'none' : 'json', data: null };
   const ct = contentTypeOf(headers);
   const isJson = JSON_TYPE.test(ct);
+  const isForm = FORM_TYPE.test(ct);
   const raw = (blob: Blob, type: string): PreparedBody => {
     if (isDelete) throw new TypeError('raw bodies cannot be sent with DELETE');
     return { kind: 'raw', data: null, raw: blob, type };
   };
-  // L9: only bodies declared as JSON go into `data`; any other content type is a raw sealed body.
+  const asData = (data: unknown): PreparedBody => ({ kind: isDelete ? 'none' : 'json', data });
+  // 8.5 (R1): JSON and form bodies go into `data`; only explicit other types are raw sealed bodies.
   if (typeof body === 'string') {
-    if (isJson) {
+    if (isForm) return asData(formData(new URLSearchParams(body)));
+    if (isJson || ct === '') {
       try {
-        return { kind: isDelete ? 'none' : 'json', data: JSON.parse(body) };
+        return asData(parseStrictJson(body).value);
       } catch {
-        throw new TypeError('body is not valid JSON');
+        throw invalidBody(isJson ? 'the JSON body is not valid strict JSON' : 'a body without content type must be strict JSON');
       }
     }
-    return raw(new Blob([body]), ct || 'text/plain;charset=utf-8');
+    return raw(new Blob([body]), ct);
   }
-  if (body instanceof URLSearchParams) return raw(new Blob([body.toString()]), ct || 'application/x-www-form-urlencoded;charset=utf-8');
+  if (body instanceof URLSearchParams) {
+    if (ct !== '' && !isForm) throw invalidBody(`URLSearchParams cannot be sent as ${ct}`);
+    return asData(formData(body));
+  }
   if (typeof FormData !== 'undefined' && body instanceof FormData) {
     const fields: Array<[string, unknown]> = [];
     const files: FileInput[] = [];
