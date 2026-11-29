@@ -32,6 +32,7 @@ export const VECTOR_FILES = [
   'query.json',
   'route-patterns.json',
   'client-ip.json',
+  'handshake-buckets.json',
   'negative.json'
 ] as const;
 

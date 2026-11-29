@@ -9,6 +9,9 @@ export class StrictJsonError extends Error {
   }
 }
 
+/** Maximum container nesting; the top-level value counts as 1 (6.11). */
+export const MAX_JSON_DEPTH = 500;
+
 export interface StrictJson {
   value: unknown;
   /** JSON pointer-like paths (`/a/0/b`) of numbers that are not integer literals in the safe range. */
@@ -118,9 +121,10 @@ export function parseStrictJson(input: Uint8Array | string): StrictJson {
     return parseInt(h, 16);
   };
   const NUM = /-?(?:0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?/y;
-  const parseValue = (path: string): unknown => {
+  const parseValue = (path: string, depth: number): unknown => {
     ws();
     const c = text[i];
+    if ((c === '{' || c === '[') && depth + 1 > MAX_JSON_DEPTH) fail('nesting too deep');
     if (c === '{') {
       i++;
       const obj: Record<string, unknown> = {};
@@ -139,7 +143,7 @@ export function parseStrictJson(input: Uint8Array | string): StrictJson {
         ws();
         if (text[i] !== ':') fail('expected colon');
         i++;
-        const v = parseValue(`${path}/${key}`);
+        const v = parseValue(`${path}/${key}`, depth + 1);
         Object.defineProperty(obj, key, { value: v, enumerable: true, writable: true, configurable: true });
         ws();
         if (text[i] === ',') {
@@ -162,7 +166,7 @@ export function parseStrictJson(input: Uint8Array | string): StrictJson {
         return arr;
       }
       for (;;) {
-        arr.push(parseValue(`${path}/${arr.length}`));
+        arr.push(parseValue(`${path}/${arr.length}`, depth + 1));
         ws();
         if (text[i] === ',') {
           i++;
@@ -196,7 +200,7 @@ export function parseStrictJson(input: Uint8Array | string): StrictJson {
     if (m![1] !== undefined || m![2] !== undefined || !Number.isSafeInteger(n)) nonIntegers.add(path);
     return n;
   };
-  const value = parseValue('');
+  const value = parseValue('', 0);
   ws();
   if (i !== text.length) fail('trailing data');
   return { value, nonIntegers };

@@ -59,3 +59,27 @@ export function queriesEqual(a: string, b: string): boolean {
   }
   return true;
 }
+
+/**
+ * Query-name grammar of 7.3 on a decoded name: base *( "[" key "]" ), where base is one or more bytes
+ * other than control characters, space, ".", "[" and "]", and key is zero or more such bytes.
+ */
+export function queryNameValid(name: Uint8Array): boolean {
+  const plain = (b: number) => b > 0x20 && b !== 0x7f && b !== 0x2e && b !== 0x5b && b !== 0x5d;
+  let i = 0;
+  while (i < name.length && plain(name[i]!)) i++;
+  if (i === 0) return false;
+  while (i < name.length) {
+    if (name[i] !== 0x5b) return false;
+    i++;
+    while (i < name.length && plain(name[i]!)) i++;
+    if (name[i] !== 0x5d) return false;
+    i++;
+  }
+  return true;
+}
+
+/** True when every decoded name of the query follows the grammar of 7.3. */
+export function queryNamesValid(q: string): boolean {
+  return normalizeQuery(q).every(([name]) => queryNameValid(name));
+}

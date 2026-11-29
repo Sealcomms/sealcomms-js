@@ -46,7 +46,13 @@ import {
   plainAllowed,
   compilePattern,
   matchPattern,
-  clientIp
+  clientIp,
+  withinLimits,
+  captureValid,
+  queryNamesValid,
+  exclusionsCovered,
+  handshakeBuckets,
+  handshakeBucketLimit
 } from '../src/core/index.js';
 import { VECTOR_FILES, b64, hex, loadVector, pattern, specRoot, unb64, unhex } from './helpers/vectors.js';
 
@@ -296,6 +302,11 @@ describe('query.json (7.3)', () => {
       expect(normalizeQuery(c.query).map(([n, val]) => [dec.decode(n), dec.decode(val)])).toEqual(c.normalized);
     });
   }
+  for (const c of v.names) {
+    it(`names ${c.query}`, () => {
+      expect(queryNamesValid(c.query)).toBe(c.valid);
+    });
+  }
   for (const c of v.paths) {
     it(`path ${c.path}`, () => {
       expect(normalizePath(c.path)).toBe(c.normalized);
@@ -317,8 +328,41 @@ describe('route-patterns.json (4.6)', () => {
     });
   }
   for (const p of v.invalid) {
-    it(`invalid ${JSON.stringify(p)}`, () => {
+    it(`invalid ${JSON.stringify(p).slice(0, 60)}`, () => {
       expect(() => compilePattern(p)).toThrow();
+    });
+  }
+  for (const c of v.limits) {
+    it(`limits ${c.name}`, () => {
+      expect(withinLimits(c.subject_type, c.subject) ? 'ok' : 'route_too_long').toBe(c.expect);
+    });
+  }
+  for (const c of v.pathological) {
+    it(`pathological ${c.pattern}`, () => {
+      const t0 = performance.now();
+      for (let i = 0; i < 2000; i++) expect(matchPattern(compilePattern(c.pattern), c.subject_type, c.subject) !== null).toBe(c.match);
+      expect(performance.now() - t0).toBeLessThan(1000);
+    });
+  }
+  for (const c of v.captures) {
+    it(`capture ${JSON.stringify(c.value)}`, () => {
+      expect(captureValid(c.value)).toBe(c.valid);
+    });
+  }
+});
+
+describe('handshake-buckets.json (5.2)', () => {
+  const v = loadVector('handshake-buckets.json');
+  it('limits', () => {
+    for (const fam of ['v4', 'v6'] as const) {
+      for (const [bits, share] of Object.entries(v.shares[fam] as Record<string, number>)) {
+        expect(handshakeBucketLimit(v.cap, share)).toBe(v.limits[fam][bits]);
+      }
+    }
+  });
+  for (const c of v.cases) {
+    it(c.ip, () => {
+      expect(handshakeBuckets(c.ip)).toEqual(c.buckets);
     });
   }
 });
@@ -338,7 +382,7 @@ describe('negative.json', () => {
   const byKind = (k: string) => v.cases.filter((c: { kind: string }) => c.kind === k);
 
   it('only contains known kinds', () => {
-    const known = ['open_request', 'open_response', 'verify_handshake', 'binding', 'details_decision', 'open_blocks', 'state_change', 'segment_bounds', 'manifest_check', 'plain_allowed'];
+    const known = ['open_request', 'open_response', 'verify_handshake', 'binding', 'details_decision', 'open_blocks', 'state_change', 'segment_bounds', 'manifest_check', 'plain_allowed', 'exclusions_cover'];
     for (const c of v.cases) expect(known).toContain(c.kind);
     expect(Object.keys(v.kinds).sort()).toEqual([...known].sort());
   });
@@ -435,6 +479,14 @@ describe('negative.json', () => {
     for (const c of byKind('state_change')) {
       it(c.name, () => {
         expect({ ends_session: isStateChange(c.snapshot, c.current) }).toEqual(c.expect);
+      });
+    }
+  });
+
+  describe('exclusions_cover (8.5)', () => {
+    for (const c of byKind('exclusions_cover')) {
+      it(c.name, () => {
+        expect({ covered: exclusionsCovered(c.excluded, c.published) }).toEqual(c.expect);
       });
     }
   });

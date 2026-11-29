@@ -171,3 +171,25 @@ export function clientIp(input: { peer: string; xForwardedFor?: string | null; t
 function inAny(ip: Uint8Array, trusted: readonly Cidr[]): boolean {
   return trusted.some((c) => inCidr(ip, c));
 }
+
+function masked(ip: Uint8Array, bits: number): Uint8Array {
+  const out = new Uint8Array(ip.length);
+  for (let i = 0, b = bits; i < ip.length; i++, b -= 8) out[i] = b >= 8 ? ip[i]! : b > 0 ? ip[i]! & ((0xff << (8 - b)) & 0xff) : 0;
+  return out;
+}
+
+export const HANDSHAKE_PREFIXES = { v4: [32, 24], v6: [64, 56, 48] } as const;
+export const DEFAULT_HANDSHAKE_SHARES = { v4: { 32: 2, 24: 10 }, v6: { 64: 2, 56: 10, 48: 25 } } as const;
+
+/** Prefix bucket keys of a client address for the handshake cap (5.2), e.g. `v4/24:203.0.113.0`. */
+export function handshakeBuckets(address: string): string[] | null {
+  const ip = parseIp(address);
+  if (!ip) return null;
+  const fam = ip.length === 4 ? 'v4' : 'v6';
+  return HANDSHAKE_PREFIXES[fam].map((bits) => `${fam}/${bits}:${formatIp(masked(ip, bits))}`);
+}
+
+/** Bucket limit: max(1, floor(cap * share / 100)). */
+export function handshakeBucketLimit(cap: number, sharePercent: number): number {
+  return Math.max(1, Math.floor((cap * sharePercent) / 100));
+}

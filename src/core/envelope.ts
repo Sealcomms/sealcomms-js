@@ -12,9 +12,9 @@ import {
   splitPayload
 } from './crypto.js';
 import { VERSION, fromUtf8, isPlainObject, minuteId, toBase64, utf8, wipe } from './encoding.js';
-import { normalizePath, queriesEqual } from './query.js';
+import { normalizePath, queriesEqual, queryNamesValid } from './query.js';
 import { parseStrictJson, isWellFormedValue, type StrictJson } from './json.js';
-import { compilePattern, matchPattern, type CompiledPattern } from './patterns.js';
+import { compilePattern, matchPattern, withinLimits, type CompiledPattern } from './patterns.js';
 
 export const BLOCK_SIZE = 65536;
 
@@ -356,7 +356,10 @@ export interface BffRouteMapping {
 
 export type RouteCheckResult =
   | { ok: true; bffClient: string | null }
-  | { ok: false; error: 'route_signature' | 'route_signature_required' | 'route_mismatch' | 'route_not_allowed' | 'client_mismatch' };
+  | {
+      ok: false;
+      error: 'route_signature' | 'route_signature_required' | 'route_mismatch' | 'route_not_allowed' | 'client_mismatch' | 'route_too_long' | 'invalid_query';
+    };
 
 interface CompiledMapping {
   method: string;
@@ -401,6 +404,11 @@ export function checkRoute(input: RouteCheckInput): RouteCheckResult {
   let path = normalizePath(input.path);
   let bffClient: string | null = null;
   const route = headerValue(input.headers, 'x-sealcomms-route');
+  if (!withinLimits('path', path)) return { ok: false, error: 'route_too_long' };
+  if (route !== undefined) {
+    const sp = route.indexOf(' ');
+    if (sp !== -1 && !withinLimits('path', normalizePath(route.slice(sp + 1)))) return { ok: false, error: 'route_too_long' };
+  }
   if (route === undefined) {
     if (input.requireRouteSignature) return { ok: false, error: 'route_signature_required' };
   } else {
@@ -431,6 +439,7 @@ export function checkRoute(input: RouteCheckInput): RouteCheckResult {
     bffClient = client;
   }
   if (input.sessionBffClient !== undefined && input.sessionBffClient !== bffClient) return { ok: false, error: 'client_mismatch' };
+  if (!queryNamesValid(input.query)) return { ok: false, error: 'invalid_query' };
   const env = input.envelope;
   if (
     String(env['method']).toUpperCase() !== method ||
