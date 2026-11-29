@@ -2,7 +2,7 @@
 
 JavaScript/TypeScript implementation of **Sealcomms** (`sealcomms-v1`): end-to-end encrypted transport between a browser, an optional BFF and an API, built on libsodium-compatible primitives (X25519, XSalsa20-Poly1305, Ed25519, BLAKE2b) through `tweetnacl` and `@noble/hashes`.
 
-The protocol is specified in [`@santosalan/sealcomms-spec`](../sealcomms-spec) (`SPEC.md`). This package follows it (draft 1.4.1) and is tested against every vector file of the spec. Points where the spec was ambiguous are listed in [SPEC-FEEDBACK.md](SPEC-FEEDBACK.md).
+The protocol is specified in [`@santosalan/sealcomms-spec`](../sealcomms-spec) (`SPEC.md`). This package follows it (draft 1.4.2) and is tested against every vector file of the spec. Points where the spec was ambiguous are listed in [SPEC-FEEDBACK.md](SPEC-FEEDBACK.md).
 
 | Import | What it is |
 | --- | --- |
@@ -92,6 +92,7 @@ Pass `audience` (the public `host[:port]` of the endpoint), an absolute `apiBase
 | `pinnedSigningKeys` | none | Comma-separated string or array of base64 Ed25519 public keys (32 bytes). Invalid entries are ignored. Any pinned key is trusted. **A build-time constant** (2.4): inline it into the bundle, never read it from run-time configuration. |
 | `publishedExclusions` | none | Build-time copy of the server's `published_exclusions`. **Server-side clients (Node/SSR) send nothing in plain without it** (N7). In browsers it is an extra condition when given. |
 | `serverSide` | auto | Treat the client as server-side; the default is true when there is no `window`/`document`. |
+| `forwardedFor` | none | Server-side clients acting for a user (SSR): the `x-forwarded-for` value sent on every request (F4). Build it with `forwardedFor(request, trust)` from `/bff`: the user's address appended to a trusted chain, or the socket peer alone. The SSR server must be in the API's trusted proxies. |
 | `tabStorage` | `sessionStorage` | Per-tab list of the wrapping key ids this tab created (L8). |
 | `runtimePinnedSigningKeys`, `allowRuntimePins` | none, `false` | Run-time pins, used only with `allowRuntimePins: true` (a warning is logged). This voids the BFF-compromise guarantee of 2.4. |
 | `bindingStorage` | `'auto'` | `'auto'`, `'wrapped'` or `'plain'` (see the security notes). |
@@ -122,7 +123,10 @@ Route lists use the pattern language of 4.6. Every pattern starts with `/` (clie
 - `*` matches one segment, and `**` (at most one per pattern) matches zero or more.
 - Control characters are invalid, and patterns and paths are limited to 2048 bytes and 64 segments.
 - Matching is linear: no backtracking.
-- Patterns are matched against the full browser path and against the path relative to `apiBase`. Invalid patterns throw at construction.
+- Patterns are matched against the request path **relative to the URL path of `apiBase`** (4.7). `excludedRoutes`, `handshakeRoutes`, `loginRoutes`, `publishedExclusions` and the verified published exclusions all follow this rule.
+  - With `apiBase: 'https://app.example.com/api'`, write `/public/**` for `/api/public/...`, not `/api/public/**`.
+  - The base is stripped on a segment boundary. A path outside `apiBase` never matches, so it is never sent in plain and never treated as a handshake route.
+  - Invalid patterns throw at construction.
 - A path over the limits is refused locally (`route_too_long`) before any exclusion matching, so it is never sent in plain.
 - A query whose names break the grammar of 7.3 (`.`, spaces, unbalanced brackets) is refused locally (`invalid_query`).
 
@@ -218,7 +222,7 @@ Lower-level pieces, for BFFs that build API calls themselves:
 - `createBffSigner({ clientId, secret, now })` → `{ configured, problem, clientId, sign({ route, apiMethod, apiPath, nonceB64 }) }`
 - `extractNonce(headers, body)`: nonce from the proof header, the JSON `request` or the multipart `x-sealcomms-nonce`.
 - `prepareApiHeaders({ signer, browserMethod, browserUrl, apiMethod, apiUrl, headers, body, forwarded })`: strips browser route headers and hop-by-hop headers, signs, and sets `x-forwarded-host/proto/for`. Returns `503 misconfigured` for sealed requests without a valid secret. It returns `400 invalid_payload` for an undecodable sealed carrier, including a multipart request without `x-sealcomms-nonce`. Pass `excluded: true` (or `excluded: (url, method) => boolean` to `forwardRequest`) for routes outside the mechanism. Forwarded host and proto lists use their first entry.
-- `routeOf(method, path)`, `stripRouteHeaders`, `forwardedFrom`, `applyForwarded`, `forwardResponse`, `misconfiguredResponse`.
+- `routeOf(method, path)`, `stripRouteHeaders`, `forwardedFrom`, `forwardedFor`, `applyForwarded`, `forwardResponse`, `misconfiguredResponse`.
 
 **Forwarded headers.** The BFF does **not** trust incoming `x-forwarded-*` by default. Pass `trust: { trustForwardedHeaders: true, trustedProxies: ['10.0.0.0/8'], peer }` to `forwardRequest` / `proxyMechanismEndpoint`, where `peer` is the socket address (e.g. `req.socket.remoteAddress`). Only then are the front proxy's host, proto and `x-forwarded-for` chain used, with the first entry of host/proto lists. The peer is always sent: alone when it is not trusted, appended to the chain when it is. An untrusted chain is never copied, and a warning is logged once when no peer is given. Without trust, the host and scheme are the BFF's own view of the request URL. Browser or API paths over 2048 bytes or 64 segments get a clear `414 route_too_long` from the BFF.
 

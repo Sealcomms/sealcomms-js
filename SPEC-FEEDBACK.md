@@ -154,3 +154,9 @@ Implementation readings taken for 1.3.0 (no blocking issues):
 
 - **R1.** Implemented as specified. A refused body uses the local code `invalid_body` with the `sealcomms.generic` notice. `URLSearchParams` with an explicit non-form content type is refused.
 - **N5.** The spec commit `90248a0` is not on `github:Sealcomms/sealcomms-spec` yet (its `main` is at `0fbe722`), so a git `devDependency` would not install. The SHA is pinned in `package.json` (`sealcomms.specCommit`) and checked by the test suite against the local checkout. Switch to `"@santosalan/sealcomms-spec": "github:Sealcomms/sealcomms-spec#<sha>"` once it is pushed.
+
+## Draft 1.4.2 notes
+
+- **4.7.** Every client list and the published exclusions are matched only against the path relative to the `apiBase` URL path. `plainAllowed` takes an optional `apiBase` for the vectors.
+- **F4.** The server-side client takes a `forwardedFor` value or function. `@santosalan/sealcomms/bff` exports `forwardedFor(request, trust)` to build it. Without it, a server-side client logs a one-time warning.
+- **Pin.** The spec commit `cdf9a60` is still not on GitHub, so it remains pinned through `sealcomms.specCommit`.
