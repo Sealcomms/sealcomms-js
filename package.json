@@ -91,6 +91,7 @@
   ],
   "scripts": {
     "build": "tsup",
+    "prepare": "npm run build",
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit -p tsconfig.json",
@@ -101,7 +102,6 @@
     "tweetnacl": "^1.0.3"
   },
   "devDependencies": {
-    "@santosalan/sealcomms-spec": "file:../sealcomms-spec",
     "@types/node": "^22.20.7",
     "esbuild": "^0.27.7",
     "fake-indexeddb": "^6.2.8",
