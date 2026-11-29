@@ -369,7 +369,7 @@ export class SealcommsClient {
     const state = this._state;
     if (state !== 'SECURE' && state !== 'PLAIN') throw this.refuse('unavailable');
     if (state === 'PLAIN') return this.sendPlain(input, init, req.url, isHandshake);
-    const prepared = await prepareBody(req.method, req.body, req.headers);
+    const prepared = await this.prepare(req.method, req.body, req.headers);
     const ex: Exchange = { url: req.url, method: req.method, headers: req.headers, prepared, init };
     if (isHandshake) return this.login(ex);
     const binding = this.session?.binding;
@@ -398,7 +398,7 @@ export class SealcommsClient {
     }
     if (!withinLimits('path', normalizePath(req.url.pathname))) throw this.refuse('route_too_long', 'sealcomms.generic');
     if (!queryNamesValid(req.url.search.replace(/^\?/, ''))) throw this.refuse('invalid_query', 'sealcomms.generic');
-    const prepared = await prepareBody(req.method, req.body, req.headers);
+    const prepared = await this.prepare(req.method, req.body, req.headers);
     if (prepared.kind === 'multipart' || prepared.kind === 'raw') throw new TypeError('download requests carry form data only');
     const ex: Exchange = { url: req.url, method: req.method, headers: req.headers, prepared, init, segment: 0 };
     if (options.serviceWorker !== false && this.serviceWorkerDownload) {
@@ -541,6 +541,16 @@ export class SealcommsClient {
 
   endpointUrl(path: string): string {
     return joinUrl(this.base.href, path);
+  }
+
+  /** Body preparation; local refusals (e.g. `forbidden_field`) are notified like other local errors. */
+  private async prepare(method: string, body: unknown, headers: Headers): Promise<PreparedBody> {
+    try {
+      return await prepareBody(method, body, headers);
+    } catch (e) {
+      if (e instanceof SealcommsError) this.notifier.notify(e.messageKey);
+      throw e;
+    }
   }
 
   private isOutside(url: URL): boolean {

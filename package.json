@@ -1,6 +1,6 @@
 {
   "name": "@santosalan/sealcomms",
-  "version": "1.0.0-beta.1",
+  "version": "1.0.0-beta.2",
   "description": "Sealcomms (sealcomms-v1) for JavaScript: browser client, download service worker and BFF helpers for end-to-end encrypted transport.",
   "license": "MIT",
   "author": "Alan Santos",

@@ -679,6 +679,20 @@ describe('sealed requests and responses (8.5, 8.7)', () => {
     expect(await (await h.client.fetch('/v1/notes?filter[status]=open&tags[]=a', { headers: h.auth() })).json()).toBe('filter[status]=open&tags[]=a');
   });
 
+  it('refuses prototype-polluting form fields locally with forbidden_field and a notice', async () => {
+    const h = await loggedIn();
+    const before = h.server.log.length;
+    const form = new FormData();
+    form.append('__proto__[admin]', '1');
+    await expect(h.client.fetch('/v1/notes', { method: 'POST', headers: h.auth(), body: form })).rejects.toMatchObject({
+      code: 'forbidden_field',
+      messageKey: 'sealcomms.generic'
+    });
+    expect(h.notices.at(-1)).toBe('sealcomms.generic');
+    expect(h.server.log.length).toBe(before);
+    expect(({} as Record<string, unknown>)['admin']).toBeUndefined();
+  });
+
   it('sends a text/plain body as a raw sealed body, never as JSON data (L9)', async () => {
     const h = await loggedIn();
     h.server.route('POST', '/api/v1/notes', (ctx) => ({ status: 200, json: { data: ctx.data, type: ctx.rawType, raw: ctx.raw ? new TextDecoder().decode(ctx.raw) : null } }));

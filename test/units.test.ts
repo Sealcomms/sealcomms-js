@@ -5,6 +5,7 @@ import {
   MESSAGE_KEYS,
   SERVER_ERROR_CODES,
   SERVER_ERROR_STATUS,
+  SealcommsError,
   formToObject,
   messageKeyFor,
   parseMechanismError,
@@ -89,7 +90,12 @@ describe('form fields (9.3)', () => {
 
   it('rejects prototype-polluting field names and builds null-prototype nodes (regression)', () => {
     for (const name of ['__proto__[polluted]', 'a[__proto__][polluted]', 'constructor[prototype][polluted]', 'a[constructor]', 'prototype']) {
-      expect(() => formToObject([[name, 'yes']])).toThrow(TypeError);
+      expect(() => formToObject([[name, 'yes']])).toThrow(SealcommsError);
+      try {
+        formToObject([[name, 'yes']]);
+      } catch (e) {
+        expect(e).toMatchObject({ code: 'forbidden_field', messageKey: 'sealcomms.generic' });
+      }
     }
     expect(({} as Record<string, unknown>)['polluted']).toBeUndefined();
     expect((Object.prototype as Record<string, unknown>)['polluted']).toBeUndefined();

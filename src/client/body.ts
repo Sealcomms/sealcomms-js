@@ -3,6 +3,7 @@ import { BLOCK_SIZE, type FileManifestEntry } from '../core/envelope.js';
 import { fileKey } from '../core/crypto.js';
 import { sealBlock, PREFIX_BYTES } from '../core/blocks.js';
 import { toBase64, wipe } from '../core/encoding.js';
+import { SealcommsError } from '../core/errors.js';
 
 export interface FileInput {
   field: string;
@@ -31,12 +32,16 @@ function blank(): Record<string, unknown> {
 /**
  * Sets `value` at a bracket-notation path: `a[b][]` builds nested objects and a trailing `[]` appends.
  * Nested objects have a null prototype; the segments `__proto__`, `constructor` and `prototype` are
- * rejected with a TypeError (no prototype pollution).
+ * rejected with a SealcommsError `forbidden_field` (no prototype pollution).
  */
 export function setBracketField(target: Record<string, unknown>, name: string, value: unknown): void {
   const m = /^([^[\]]+)((?:\[[^[\]]*\])*)$/.exec(name);
   const keys = m ? [m[1]!, ...Array.from(m[2]!.matchAll(/\[([^[\]]*)\]/g), (x) => x[1]!)] : [name];
-  for (const k of keys) if (FORBIDDEN_SEGMENTS.has(k)) throw new TypeError(`form field name segment ${JSON.stringify(k)} is not allowed`);
+  for (const k of keys) {
+    if (FORBIDDEN_SEGMENTS.has(k)) {
+      throw new SealcommsError('forbidden_field', { message: `sealcomms: form field name segment ${JSON.stringify(k)} is not allowed`, messageKey: 'sealcomms.generic' });
+    }
+  }
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let node: any = target;
   for (let i = 0; i < keys.length; i++) {

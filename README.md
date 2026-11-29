@@ -130,6 +130,7 @@ Bodies (L9):
 - Only bodies declared as JSON (`application/json`, `*/*+json`) or plain objects go into the envelope `data`.
 - Any other content type (a `text/plain` string, `Blob`, `ArrayBuffer`, `URLSearchParams`) is sent as a raw sealed body with its `type`.
 - `FormData` with files is multipart; without files its fields become `data`.
+- Form field names whose bracket segments include `__proto__`, `constructor` or `prototype` are refused locally (`forbidden_field`, with the `sealcomms.generic` notice). Nested form objects have a null prototype.
 
 Responses: the application sees the envelope status and **only the sealed headers** (the server's `response_headers` allowlist), never wire headers. HEAD on protected routes is refused locally (`unsupported_method`).
 
