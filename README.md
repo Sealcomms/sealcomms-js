@@ -2,7 +2,7 @@
 
 JavaScript/TypeScript implementation of **Sealcomms** (`sealcomms-v1`): end-to-end encrypted transport between a browser, an optional BFF and an API, built on libsodium-compatible primitives (X25519, XSalsa20-Poly1305, Ed25519, BLAKE2b) through `tweetnacl` and `@noble/hashes`.
 
-The protocol is specified in [`@santosalan/sealcomms-spec`](../sealcomms-spec) (`SPEC.md`). This package follows it (draft 1.3.0) and is tested against every vector file of the spec. Points where the spec was ambiguous are listed in [SPEC-FEEDBACK.md](SPEC-FEEDBACK.md).
+The protocol is specified in [`@santosalan/sealcomms-spec`](../sealcomms-spec) (`SPEC.md`). This package follows it (draft 1.4.0) and is tested against every vector file of the spec. Points where the spec was ambiguous are listed in [SPEC-FEEDBACK.md](SPEC-FEEDBACK.md).
 
 | Import | What it is |
 | --- | --- |
@@ -90,6 +90,9 @@ Pass `audience` (the public `host[:port]` of the endpoint), an absolute `apiBase
 | --- | --- | --- |
 | `apiBase` | — (required) | Base URL the browser calls (API or BFF). Relative values resolve against `location.origin`. |
 | `pinnedSigningKeys` | none | Comma-separated string or array of base64 Ed25519 public keys (32 bytes). Invalid entries are ignored. Any pinned key is trusted. **A build-time constant** (2.4): inline it into the bundle, never read it from run-time configuration. |
+| `publishedExclusions` | none | Build-time copy of the server's `published_exclusions`. **Server-side clients (Node/SSR) send nothing in plain without it** (N7). In browsers it is an extra condition when given. |
+| `serverSide` | auto | Treat the client as server-side; the default is true when there is no `window`/`document`. |
+| `tabStorage` | `sessionStorage` | Per-tab list of the wrapping key ids this tab created (L8). |
 | `runtimePinnedSigningKeys`, `allowRuntimePins` | none, `false` | Run-time pins, used only with `allowRuntimePins: true` (a warning is logged). This voids the BFF-compromise guarantee of 2.4. |
 | `bindingStorage` | `'auto'` | `'auto'`, `'wrapped'` or `'plain'` (see the security notes). |
 | `dev` | `false` | Without pinned keys, accept unsigned answers and handshakes with a warning. Without pins and without `dev`, the client stays `UNAVAILABLE`. |
@@ -115,7 +118,18 @@ Pass `audience` (the public `host[:port]` of the endpoint), an absolute `apiBase
 | `now` | `Date.now` | Clock in milliseconds. |
 | `largeDownloadBytes` | 500 MB | Size from which an in-memory download first shows `sealcomms.download_unsupported`. |
 
-Route lists use the pattern language of 4.6. Every pattern starts with `/` (client lists are path patterns only). `*` matches one segment, `**` matches zero or more, and the rest is literal. Patterns are matched against the full browser path and against the path relative to `apiBase`. Invalid patterns throw at construction.
+Route lists use the pattern language of 4.6. Every pattern starts with `/` (client lists are path patterns only).
+- `*` matches one segment, and `**` (at most one per pattern) matches zero or more.
+- Control characters are invalid, and patterns and paths are limited to 2048 bytes and 64 segments.
+- Matching is linear: no backtracking.
+- Patterns are matched against the full browser path and against the path relative to `apiBase`. Invalid patterns throw at construction.
+- A path over the limits is refused locally (`route_too_long`) before any exclusion matching, so it is never sent in plain.
+- A query whose names break the grammar of 7.3 (`.`, spaces, unbalanced brackets) is refused locally (`invalid_query`).
+
+Bodies (L9):
+- Only bodies declared as JSON (`application/json`, `*/*+json`) or plain objects go into the envelope `data`.
+- Any other content type (a `text/plain` string, `Blob`, `ArrayBuffer`, `URLSearchParams`) is sent as a raw sealed body with its `type`.
+- `FormData` with files is multipart; without files its fields become `data`.
 
 Responses: the application sees the envelope status and **only the sealed headers** (the server's `response_headers` allowlist), never wire headers. HEAD on protected routes is refused locally (`unsupported_method`).
 
@@ -203,7 +217,7 @@ Lower-level pieces, for BFFs that build API calls themselves:
 - `prepareApiHeaders({ signer, browserMethod, browserUrl, apiMethod, apiUrl, headers, body, forwarded })`: strips browser route headers and hop-by-hop headers, signs, and sets `x-forwarded-host/proto/for`. Returns `503 misconfigured` for sealed requests without a valid secret. It returns `400 invalid_payload` for an undecodable sealed carrier, including a multipart request without `x-sealcomms-nonce`. Pass `excluded: true` (or `excluded: (url, method) => boolean` to `forwardRequest`) for routes outside the mechanism. Forwarded host and proto lists use their first entry.
 - `routeOf(method, path)`, `stripRouteHeaders`, `forwardedFrom`, `applyForwarded`, `forwardResponse`, `misconfiguredResponse`.
 
-**Forwarded headers.** The BFF does **not** trust incoming `x-forwarded-*` by default. Pass `trust: { trustForwardedHeaders: true, trustedProxies: ['10.0.0.0/8'], peer }` to `forwardRequest` / `proxyMechanismEndpoint`, where `peer` is the socket address (e.g. `req.socket.remoteAddress`). Only then are the front proxy's host, proto and `x-forwarded-for` chain used, with the first entry of host/proto lists. The peer is always appended to `x-forwarded-for`, and an untrusted chain is never copied. Without trust, the host and scheme are the BFF's own view of the request URL.
+**Forwarded headers.** The BFF does **not** trust incoming `x-forwarded-*` by default. Pass `trust: { trustForwardedHeaders: true, trustedProxies: ['10.0.0.0/8'], peer }` to `forwardRequest` / `proxyMechanismEndpoint`, where `peer` is the socket address (e.g. `req.socket.remoteAddress`). Only then are the front proxy's host, proto and `x-forwarded-for` chain used, with the first entry of host/proto lists. The peer is always sent: alone when it is not trusted, appended to the chain when it is. An untrusted chain is never copied, and a warning is logged once when no peer is given. Without trust, the host and scheme are the BFF's own view of the request URL. Browser or API paths over 2048 bytes or 64 segments get a clear `414 route_too_long` from the BFF.
 
 The BFF never opens payloads and never logs them. Keep your own access logs free of `x-sealcomms-proof` and request bodies.
 
@@ -215,7 +229,10 @@ The BFF never opens payloads and never logs them. Keep your own access logs free
 - **What `wrapped` storage does:** the binding key is stored as AES-256-GCM ciphertext `{v, iv, ct}` (additional data `sealcomms-v1/binding-wrap`) beside the token. The wrapping key is a **non-extractable** `CryptoKey` kept in IndexedDB (database `sealcomms`, store `keys`, record `binding-wrap`). A copy of browser storage (a storage dump, disk forensics, local storage sync or backup, a script that can read storage but cannot run in the page later) does not reveal the binding key.
 - **What `wrapped` storage does not do:** it does not protect against code running in the page. Such code can call `decrypt` through the key handle, or read the unwrapped key, which must be in memory while the session is active: WebCrypto has no XSalsa20-Poly1305 or BLAKE2b, so v1 needs the raw key bytes. It changes nothing on the wire.
 - `auto` (the default) wraps when `isSecureContext`, `crypto.subtle` and IndexedDB are available and the key can be created and read back, and otherwise falls back to `plain` (base64 beside the token). `wrapped` never falls back: if wrapping is impossible, the login fails with `unavailable` and the session is ended. A missing wrapping key or a failed unwrap ends the session (`session_ended`). The ciphertext is never used as a key.
-- The wrapping key is deleted whenever the session ends, including an explicit logout.
+- Every login gets its own wrapping key, stored in IndexedDB under a random key id. The tab's `sessionStorage` lists the ids that tab created.
+  - A logout or session end in one tab deletes only that tab's ids.
+  - Keys that are orphaned and older than `wrapKeyMaxAgeMs` (30 days) are swept under the Web Lock.
+  - A record replaced by another tab is never touched.
 - **Clear error bodies are unauthenticated.** The client acts on them only as the spec describes (one clock retry, session end on `missing_key`, notices). Clear bodies of any other shape are rejected (`response_invalid`).
 - Every response is bound to its request: rid, method, path and status are checked, and the response must fall in the ±1 minute window. Files are checked for block order, truncation, extension and size.
 - Secrets, nonces, payloads, proof headers and decrypted contents are never logged. Ephemeral secrets, shared secrets, minute keys and file keys are wiped after use (best effort in JavaScript).

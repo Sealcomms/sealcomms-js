@@ -142,3 +142,10 @@ Implementation readings taken for 1.3.0 (no blocking issues):
 - **Matching published exclusions.** `excluded_routes` from the details answer is matched against the full browser path only. The local `excludedRoutes` are matched against the full path and against the path relative to `apiBase`.
 - **Envelope status 100–199.** The spec allows it, but a fetch `Response` cannot carry it, so the client treats it as `response_invalid`.
 - **The refused-exclusion code.** The spec gives only the message (`generic`). The client uses `exclusion_not_published` as the local code.
+
+## Draft 1.4.0 notes
+
+- **L9 and form encodings.** `URLSearchParams` and `application/x-www-form-urlencoded` strings are non-JSON content types, so they are sent as raw sealed bodies with their type. `FormData` without files keeps its fields as `data` (9.3). An object body with a non-JSON content type is refused locally. A string without a content type is raw `text/plain;charset=utf-8`, which is what `fetch` itself would send.
+- **N7.** "Server-side" is detected as "no `window` or no `document`", and the `serverSide` option overrides it. In browsers the build-time `publishedExclusions`, when given, is an extra condition on top of the verified list.
+- **M4 without a known peer.** A standard `Request` does not carry the socket peer. The helpers send it when `trust.peer` is given, and log a one-time warning when it is not.
+- **L8 sweep.** The age limit for orphaned keys is the `wrapKeyMaxAgeMs` option (default 30 days), because the library does not know the host's session lifetime.
