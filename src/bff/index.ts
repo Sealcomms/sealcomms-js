@@ -4,9 +4,12 @@ import { routeSignature, routeString, splitPayload, NONCE_BYTES } from '../core/
 import { formatTime, fromBase64, isPlainObject, minuteId, toBase64 } from '../core/encoding.js';
 import { mechanismErrorBody, SERVER_ERROR_STATUS } from '../core/errors.js';
 import { normalizePath } from '../core/query.js';
+import { formatIp, isTrusted, parseIp, parseTrustedProxies } from '../core/clientip.js';
 
 export const CLIENT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 export const ROUTE_HEADERS = ['x-sealcomms-client', 'x-sealcomms-route', 'x-sealcomms-route-signature'] as const;
+/** Incoming forwarding headers are never passed through; they are rebuilt by `forwardedFrom`. */
+const FORWARDING = ['x-forwarded-host', 'x-forwarded-proto', 'x-forwarded-for', 'x-forwarded-port', 'forwarded', 'x-real-ip'];
 const HOP_BY_HOP = ['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'te', 'trailer', 'host', 'content-length'];
 const BODYLESS = new Set(['GET', 'HEAD']);
 
@@ -144,16 +147,44 @@ export interface ForwardedInfo {
   for?: string;
 }
 
-/** Forwarded values: explicit ones win, otherwise those set by the front proxy, otherwise the request itself. */
-export function forwardedFrom(request: Request, explicit: ForwardedInfo = {}): ForwardedInfo {
+export interface ForwardedTrust {
+  /** Read incoming `x-forwarded-*` at all (default false). Requires `peer` and `trustedProxies`. */
+  trustForwardedHeaders?: boolean;
+  /** IPs/CIDRs of this BFF's own front proxies. */
+  trustedProxies?: readonly string[] | string;
+  /** Socket address of the peer that sent the request to this BFF. */
+  peer?: string;
+}
+
+/**
+ * Forwarded values (10.5). Explicit ones win. Incoming `x-forwarded-*` are read only when
+ * `trustForwardedHeaders` is set and the socket peer is one of `trustedProxies`; otherwise the BFF's own
+ * view is used (URL host and scheme). `for` is the trusted incoming chain (or nothing) with the peer
+ * appended; an untrusted chain is never copied.
+ */
+export function forwardedFrom(request: Request, explicit: ForwardedInfo = {}, trust: ForwardedTrust = {}): ForwardedInfo {
   const url = new URL(request.url);
+  const trusted =
+    trust.trustForwardedHeaders === true && typeof trust.peer === 'string' && isTrusted(trust.peer, parseTrustedProxies(trust.trustedProxies));
+  const fh = trusted ? firstEntry(request.headers.get('x-forwarded-host')) : null;
+  const fp = trusted ? firstEntry(request.headers.get('x-forwarded-proto')) : null;
   const out: ForwardedInfo = {
-    host: explicit.host ?? firstEntry(request.headers.get('x-forwarded-host')) ?? request.headers.get('host') ?? url.host,
-    proto: explicit.proto ?? firstEntry(request.headers.get('x-forwarded-proto')) ?? url.protocol.replace(/:$/, '')
+    host: firstEntry(explicit.host) ?? fh ?? url.host,
+    proto: firstEntry(explicit.proto) ?? fp ?? url.protocol.replace(/:$/, '')
   };
-  const f = explicit.for ?? request.headers.get('x-forwarded-for');
-  if (f) out.for = f;
+  if (explicit.for !== undefined) out.for = explicit.for;
+  else {
+    const chain = trusted ? (request.headers.get('x-forwarded-for') ?? '').trim() : '';
+    const peer = trust.peer ? formatPeer(trust.peer) : '';
+    const f = [chain, peer].filter((x) => x !== '').join(', ');
+    if (f) out.for = f;
+  }
   return out;
+}
+
+function formatPeer(peer: string): string {
+  const b = parseIp(peer);
+  return b ? formatIp(b) : peer.trim();
 }
 
 /** First entry of a comma-separated forwarded list (13.3), or null when empty. */
@@ -169,6 +200,7 @@ export function applyForwarded(headers: Headers, f: ForwardedInfo): Headers {
   if (host) headers.set('x-forwarded-host', host);
   if (proto) headers.set('x-forwarded-proto', proto);
   if (f.for) headers.set('x-forwarded-for', f.for);
+  else headers.delete('x-forwarded-for');
   return headers;
 }
 
@@ -199,7 +231,7 @@ export type PrepareResult = { ok: true; headers: Headers; signed: boolean } | { 
 export function prepareApiHeaders(input: PrepareInput): PrepareResult {
   const headers = new Headers(input.headers);
   stripRouteHeaders(headers);
-  for (const h of HOP_BY_HOP) headers.delete(h);
+  for (const h of [...HOP_BY_HOP, ...FORWARDING]) headers.delete(h);
   if (input.forwarded) applyForwarded(headers, input.forwarded);
   if (input.excluded) return { ok: true, headers, signed: false };
   const nonce = extractNonce(input.headers, input.body);
@@ -235,8 +267,10 @@ export interface ForwardOptions {
   /** Maps the browser request to the API request. The browser query string is always kept (10.4). */
   target: (browserUrl: URL, method: string) => { url: string | URL; method?: string };
   fetch?: typeof fetch;
-  /** Forwarded host/proto/IP; defaults to what the front proxy set (see `forwardedFrom`). */
+  /** Explicit forwarded host/proto/IP; otherwise derived by `forwardedFrom` with `trust`. */
   forwarded?: ForwardedInfo;
+  /** Which incoming forwarded headers to trust (default: none) and the socket peer to append. */
+  trust?: ForwardedTrust;
   /** Path the browser used, when the framework rewrote `request.url`. */
   browserPath?: string;
   /** Last chance to adjust API headers (e.g. turn a session cookie into a bearer token). */
@@ -274,7 +308,7 @@ export async function forwardRequest(request: Request, options: ForwardOptions):
     apiUrl,
     headers: request.headers,
     body: jsonBody,
-    forwarded: options.forwarded ?? forwardedFrom(request),
+    forwarded: forwardedFrom(request, options.forwarded, options.trust),
     excluded: typeof options.excluded === 'function' ? options.excluded(browserUrl, method) : options.excluded === true
   });
   if (!prepared.ok) {
@@ -298,11 +332,11 @@ export async function forwardRequest(request: Request, options: ForwardOptions):
  */
 export async function proxyMechanismEndpoint(
   request: Request,
-  options: { apiUrl: string | URL; fetch?: typeof fetch; forwarded?: ForwardedInfo }
+  options: { apiUrl: string | URL; fetch?: typeof fetch; forwarded?: ForwardedInfo; trust?: ForwardedTrust }
 ): Promise<Response> {
   const headers = stripRouteHeaders(new Headers(request.headers));
-  for (const h of HOP_BY_HOP) headers.delete(h);
-  applyForwarded(headers, options.forwarded ?? forwardedFrom(request));
+  for (const h of [...HOP_BY_HOP, ...FORWARDING]) headers.delete(h);
+  applyForwarded(headers, forwardedFrom(request, options.forwarded, options.trust));
   headers.set('cache-control', 'no-store');
   const method = request.method.toUpperCase();
   const f = options.fetch ?? globalThis.fetch;

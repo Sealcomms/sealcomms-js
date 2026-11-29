@@ -154,12 +154,58 @@ describe('API header preparation (10.3, 10.5, 10.7)', () => {
     expect(r.ok && r.headers.get('x-sealcomms-route')).toBeNull();
   });
 
-  it('uses the first entry of forwarded host and proto lists', () => {
-    const req = new Request('http://bff.internal/x', { headers: { 'x-forwarded-host': 'app.example.test:8443, proxy.internal', 'x-forwarded-proto': 'https,http', 'x-forwarded-for': '203.0.113.9, 10.0.0.1' } });
-    expect(forwardedFrom(req)).toEqual({ host: 'app.example.test:8443', proto: 'https', for: '203.0.113.9, 10.0.0.1' });
-    const r = prepareApiHeaders({ signer, browserMethod: 'GET', browserUrl: '/b', apiUrl: 'http://a/b', headers: new Headers(), forwarded: { host: 'a.test, b.test', proto: ' https , http' } });
+  it('does not trust incoming forwarded headers by default and appends the peer', () => {
+    const req = new Request('https://bff.example.test/x', {
+      headers: { 'x-forwarded-host': 'evil.example', 'x-forwarded-proto': 'http', 'x-forwarded-for': '1.2.3.4' }
+    });
+    expect(forwardedFrom(req)).toEqual({ host: 'bff.example.test', proto: 'https' });
+    expect(forwardedFrom(req, {}, { peer: '203.0.113.9' })).toEqual({ host: 'bff.example.test', proto: 'https', for: '203.0.113.9' });
+    // Trusted flag without a matching peer: still not trusted.
+    expect(forwardedFrom(req, {}, { trustForwardedHeaders: true, trustedProxies: ['10.0.0.0/8'], peer: '203.0.113.9' })).toEqual({
+      host: 'bff.example.test',
+      proto: 'https',
+      for: '203.0.113.9'
+    });
+    // A list without the flag: not trusted.
+    expect(forwardedFrom(req, {}, { trustedProxies: ['10.0.0.0/8'], peer: '10.0.0.2' }).host).toBe('bff.example.test');
+  });
+
+  it('trusts forwarded headers from its own trusted proxies, first entry of lists, peer appended', () => {
+    const req = new Request('http://bff.internal/x', {
+      headers: { 'x-forwarded-host': 'app.example.test:8443, proxy.internal', 'x-forwarded-proto': 'https,http', 'x-forwarded-for': '198.51.100.1' }
+    });
+    expect(forwardedFrom(req, {}, { trustForwardedHeaders: true, trustedProxies: '10.0.0.0/8', peer: '10.0.0.2' })).toEqual({
+      host: 'app.example.test:8443',
+      proto: 'https',
+      for: '198.51.100.1, 10.0.0.2'
+    });
+    const r = prepareApiHeaders({
+      signer,
+      browserMethod: 'GET',
+      browserUrl: '/b',
+      apiUrl: 'http://a/b',
+      headers: new Headers({ 'x-forwarded-for': '6.6.6.6', 'x-real-ip': '6.6.6.6' }),
+      forwarded: { host: 'a.test, b.test', proto: ' https , http' }
+    });
     expect(r.ok && r.headers.get('x-forwarded-host')).toBe('a.test');
     expect(r.ok && r.headers.get('x-forwarded-proto')).toBe('https');
+    expect(r.ok && r.headers.get('x-forwarded-for')).toBeNull();
+    expect(r.ok && r.headers.get('x-real-ip')).toBeNull();
+  });
+
+  it('forwardRequest never copies an untrusted incoming chain', async () => {
+    let seen: Headers | null = null;
+    await forwardRequest(new Request('https://app.example.test/bff/x', { headers: { 'x-forwarded-for': '1.1.1.1', 'x-forwarded-host': 'evil' } }), {
+      signer,
+      target: () => ({ url: 'http://api.internal/api/x' }),
+      trust: { peer: '203.0.113.9' },
+      fetch: async (_i, init) => {
+        seen = new Headers(init?.headers);
+        return new Response('{}');
+      }
+    });
+    expect(seen!.get('x-forwarded-for')).toBe('203.0.113.9');
+    expect(seen!.get('x-forwarded-host')).toBe('app.example.test');
   });
 
   it('answers 400 invalid_payload for an undecodable sealed carrier', () => {
