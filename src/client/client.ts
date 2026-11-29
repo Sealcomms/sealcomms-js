@@ -84,8 +84,13 @@ export interface SealcommsClientOptions {
   now?: () => number;
   /** Open sealed objects found one level down (8.5 step 5). Default false. */
   allowNestedSealed?: boolean;
-  /** Download service worker settings, or false to disable it. */
-  serviceWorker?: false | { scriptUrl?: string; scope?: string };
+  /**
+   * Headers that authenticate the mechanism's own session requests (incident reports of 5.4), e.g. the
+   * bearer token. Cookie sessions need nothing beyond `credentials`.
+   */
+  sessionHeaders?: () => HeadersInit | Promise<HeadersInit>;
+  /** In-memory downloads of this size or more show `sealcomms.download_unsupported` first. Default 500 MB. */
+  largeDownloadBytes?: number;
 }
 
 export interface SealcommsRequestInit extends Omit<RequestInit, 'body'> {
@@ -883,7 +888,7 @@ export class SealcommsClient {
     const r0 = await this.fetchSegment(ex, binding, 0, null);
     if (r0 instanceof Response) return { ok: false, response: r0 };
     const d = r0.descriptor;
-    if (d.size >= LARGE_DOWNLOAD_BYTES) this.notifier.notify('sealcomms.download_unsupported');
+    if (d.size >= (this.options.largeDownloadBytes ?? LARGE_DOWNLOAD_BYTES)) this.notifier.notify('sealcomms.download_unsupported');
     const parts: Uint8Array[] = [r0.plain];
     await this.remainingSegments(ex, binding, d, parts);
     return { ok: true, via: 'memory', name: d.name, type: d.type, size: d.size, etag: d.etag, blob: new Blob(parts as BlobPart[], { type: d.type }) };
@@ -897,7 +902,7 @@ export class SealcommsClient {
   ): Promise<Response> {
     const r0 = await this.openSegment(out, 0, null, ex);
     const d = r0.descriptor;
-    if (d.size >= LARGE_DOWNLOAD_BYTES) this.notifier.notify('sealcomms.download_unsupported');
+    if (d.size >= (this.options.largeDownloadBytes ?? LARGE_DOWNLOAD_BYTES)) this.notifier.notify('sealcomms.download_unsupported');
     const parts: Uint8Array[] = [r0.plain];
     await this.remainingSegments(ex, binding, d, parts);
     const headers = new Headers();
@@ -1010,7 +1015,8 @@ export class SealcommsClient {
         const data: Record<string, string> = { code };
         if (path) data['path'] = safePath(path).slice(0, 255);
         const url = new URL(this.endpointUrl(this.endpoints.incidents));
-        const headers = new Headers({ accept: 'application/json' });
+        const headers = new Headers(this.options.sessionHeaders ? await this.options.sessionHeaders() : undefined);
+        headers.set('accept', 'application/json');
         const ex: Exchange = { url, method: 'POST', headers, prepared: { kind: 'json', data }, init: { credentials: this.options.credentials }, silent: true };
         await this.run(ex, binding);
       }
