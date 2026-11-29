@@ -108,9 +108,16 @@ describe('form fields (9.3)', () => {
     expect(await prepareBody('POST', '{"a":1}', json)).toEqual({ kind: 'json', data: { a: 1 } });
     expect(await prepareBody('POST', null, json)).toEqual({ kind: 'json', data: null });
     expect(await prepareBody('DELETE', '{"a":1}', json)).toEqual({ kind: 'none', data: { a: 1 } });
-    expect(await prepareBody('POST', new URLSearchParams('a[]=1&a[]=2'), new Headers())).toEqual({ kind: 'json', data: { a: ['1', '2'] } });
-    expect(await prepareBody('POST', 'a=1', new Headers({ 'content-type': 'application/x-www-form-urlencoded' }))).toEqual({ kind: 'json', data: { a: '1' } });
-    expect((await prepareBody('PUT', 'not json', new Headers({ 'content-type': 'text/csv' }))).kind).toBe('raw');
+    expect(await prepareBody('POST', '{"a":1}', new Headers({ 'content-type': 'application/problem+json; charset=utf-8' }))).toEqual({ kind: 'json', data: { a: 1 } });
+    // L9: a non-JSON content type is always a raw sealed body with that type, never JSON data.
+    expect(await prepareBody('POST', '{"a":1}', new Headers({ 'content-type': 'text/plain' }))).toMatchObject({ kind: 'raw', type: 'text/plain' });
+    expect(await prepareBody('POST', '{"a":1}', new Headers())).toMatchObject({ kind: 'raw', type: 'text/plain;charset=utf-8' });
+    expect(await prepareBody('POST', new URLSearchParams('a[]=1&a[]=2'), new Headers())).toMatchObject({ kind: 'raw', type: 'application/x-www-form-urlencoded;charset=utf-8' });
+    expect(await prepareBody('POST', 'a=1', new Headers({ 'content-type': 'application/x-www-form-urlencoded' }))).toMatchObject({ kind: 'raw' });
+    expect(await prepareBody('PUT', 'not json', new Headers({ 'content-type': 'text/csv' }))).toMatchObject({ kind: 'raw', type: 'text/csv' });
+    expect(await prepareBody('PUT', new Blob(['x'], { type: 'image/png' }), new Headers())).toMatchObject({ kind: 'raw', type: 'image/png' });
+    await expect(prepareBody('DELETE', 'text', new Headers({ 'content-type': 'text/plain' }))).rejects.toThrow(TypeError);
+    await expect(prepareBody('POST', { a: 1 }, new Headers({ 'content-type': 'text/plain' }))).rejects.toThrow(TypeError);
     expect((await prepareBody('PUT', new Uint8Array([1, 2]), new Headers())).kind).toBe('raw');
     expect((await prepareBody('PUT', new ReadableStream({ start: (c) => (c.enqueue(new Uint8Array([1])), c.close()) }), new Headers())).kind).toBe('raw');
     const fd = new FormData();

@@ -15,8 +15,8 @@ import { openBlocks } from '../core/blocks.js';
 import { contentDisposition } from '../core/http.js';
 import { SealcommsError, messageKeyFor, parseMechanismError, type MessageKey } from '../core/errors.js';
 import { parseStrictJson } from '../core/json.js';
-import { plainAllowed } from '../core/patterns.js';
-import { normalizePath } from '../core/query.js';
+import { plainAllowed, withinLimits } from '../core/patterns.js';
+import { normalizePath, queryNamesValid } from '../core/query.js';
 import { BindingStore, type BindingStorageMode, type KeyValueStorage, type WrapKeyStore } from './storage.js';
 import { Notifier, RouteMatcher, browserAudience, joinUrl, resolveBase, safePath, type Translate } from './util.js';
 import { manifestEntry, newPrefix, prepareBody, sealFile, type PreparedBody } from './body.js';
@@ -66,6 +66,8 @@ export interface SealcommsClientOptions {
   /** Storage in the same scope as the session token. Defaults to localStorage. */
   storage?: KeyValueStorage;
   storageKey?: string;
+  /** Per-tab storage of this tab's wrapping key ids (L8). Defaults to sessionStorage. */
+  tabStorage?: KeyValueStorage;
   /** Wrapping key holder for `wrapped` mode. Defaults to IndexedDB; `null` disables wrapping. */
   wrapKeyStore?: WrapKeyStore | null;
   subtle?: SubtleCrypto | null;
@@ -92,6 +94,14 @@ export interface SealcommsClientOptions {
   runtimePinnedSigningKeys?: string | readonly string[];
   /** Explicit opt-in for `runtimePinnedSigningKeys`. Default false. */
   allowRuntimePins?: boolean;
+  /**
+   * Build-time copy of the server's published exclusions (path patterns). Outside browsers (Node, SSR)
+   * a route is sent in plain only if it matches this list as well (N7); without it nothing goes out in
+   * plain. In browsers it is an extra condition when given.
+   */
+  publishedExclusions?: readonly string[];
+  /** Treat this client as server-side (Node/SSR). Default: true when there is no `window`/`document`. */
+  serverSide?: boolean;
   /**
    * Headers that authenticate the mechanism's own session requests (incident reports of 5.4), e.g. the
    * bearer token. Cookie sessions need nothing beyond `credentials`.
@@ -234,7 +244,8 @@ export class SealcommsClient {
       wrapKeyStore: options.wrapKeyStore,
       subtle: options.subtle,
       secureContext: options.secureContext,
-      random: randomBytes
+      random: randomBytes,
+      tabStorage: options.tabStorage
     });
     this.notifier = new Notifier(options.notify, options.translate, options.messages, this.nowMs);
     if (this.pinnedKeys.length === 0) {
@@ -334,6 +345,9 @@ export class SealcommsClient {
   async fetch(input: RequestInfo | URL, init: SealcommsRequestInit = {}): Promise<Response> {
     const req = await this.normalizeRequest(input, init);
     const target = typeof Request !== 'undefined' && input instanceof Request ? input : req.url.href;
+    if (req.url.origin !== this.base.origin) return this.fetchImpl(target, stripCustom(init) as RequestInit);
+    // Limits come before any exclusion matching: an oversized path is never sent in plain (4.6).
+    if (!withinLimits('path', normalizePath(req.url.pathname))) throw this.refuse('route_too_long', 'sealcomms.generic');
     if (this.isOutside(req.url)) return this.fetchImpl(target, stripCustom(init) as RequestInit);
     if (this.excluded.matches(req.url.pathname)) {
       await this.ensureReady(false);
@@ -349,6 +363,7 @@ export class SealcommsClient {
       throw this.refuse('exclusion_not_published', 'sealcomms.generic');
     }
     if (req.method === 'HEAD') throw this.refuse('unsupported_method', 'sealcomms.generic');
+    if (!queryNamesValid(req.url.search.replace(/^\?/, ''))) throw this.refuse('invalid_query', 'sealcomms.generic');
     const isHandshake = this.handshakeRoutes.matches(req.url.pathname);
     await this.ensureReady(isHandshake);
     const state = this._state;
@@ -381,6 +396,8 @@ export class SealcommsClient {
       await this.endSession('session_ended');
       throw new SealcommsError('missing_key', { messageKey: 'sealcomms.session_ended' });
     }
+    if (!withinLimits('path', normalizePath(req.url.pathname))) throw this.refuse('route_too_long', 'sealcomms.generic');
+    if (!queryNamesValid(req.url.search.replace(/^\?/, ''))) throw this.refuse('invalid_query', 'sealcomms.generic');
     const prepared = await prepareBody(req.method, req.body, req.headers);
     if (prepared.kind === 'multipart' || prepared.kind === 'raw') throw new TypeError('download requests carry form data only');
     const ex: Exchange = { url: req.url, method: req.method, headers: req.headers, prepared, init, segment: 0 };
@@ -533,8 +550,19 @@ export class SealcommsClient {
 
   /** The verified (or dev-mode) published exclusions of the current answer allow plain sending. */
   private publishedAllows(pathname: string): boolean {
+    const path = normalizePath(pathname);
     const published = this.good?.decision.excludedRoutes ?? [];
-    return plainAllowed({ local: ['/**'], published, path: normalizePath(pathname) });
+    if (!plainAllowed({ local: ['/**'], published, path })) return false;
+    const buildTime = this.options.publishedExclusions;
+    if (buildTime) return plainAllowed({ local: ['/**'], published: buildTime, path });
+    // Server-side clients need the build-time copy (N7).
+    return !this.serverSide;
+  }
+
+  private get serverSide(): boolean {
+    if (this.options.serverSide !== undefined) return this.options.serverSide;
+    const g = globalThis as { window?: unknown; document?: unknown };
+    return typeof g.window === 'undefined' || typeof g.document === 'undefined';
   }
 
   private pagePath(): string | undefined {

@@ -18,6 +18,7 @@ export type PreparedBody =
   | { kind: 'raw'; data: unknown; raw: Blob; type: string };
 
 const BODYLESS = new Set(['GET', 'HEAD']);
+const JSON_TYPE = /^application\/(?:[a-z0-9!#$&^_.-]+\+)?json(?:\s*;|$)/;
 
 const FORBIDDEN_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -107,21 +108,23 @@ export async function prepareBody(method: string, body: unknown, headers: Header
   const isDelete = m === 'DELETE';
   if (body === undefined || body === null) return { kind: isDelete ? 'none' : 'json', data: null };
   const ct = contentTypeOf(headers);
+  const isJson = JSON_TYPE.test(ct);
+  const raw = (blob: Blob, type: string): PreparedBody => {
+    if (isDelete) throw new TypeError('raw bodies cannot be sent with DELETE');
+    return { kind: 'raw', data: null, raw: blob, type };
+  };
+  // L9: only bodies declared as JSON go into `data`; any other content type is a raw sealed body.
   if (typeof body === 'string') {
-    if (ct.includes('application/x-www-form-urlencoded')) {
-      return { kind: isDelete ? 'none' : 'json', data: formToObject(new URLSearchParams(body)) };
-    }
-    if (ct === '' || ct.includes('json') || ct.startsWith('text/plain')) {
+    if (isJson) {
       try {
         return { kind: isDelete ? 'none' : 'json', data: JSON.parse(body) };
       } catch {
-        if (ct.includes('json')) throw new TypeError('body is not valid JSON');
+        throw new TypeError('body is not valid JSON');
       }
     }
-    if (isDelete) return { kind: 'none', data: body };
-    return { kind: 'raw', data: null, raw: new Blob([body]), type: ct || 'text/plain;charset=utf-8' };
+    return raw(new Blob([body]), ct || 'text/plain;charset=utf-8');
   }
-  if (body instanceof URLSearchParams) return { kind: isDelete ? 'none' : 'json', data: formToObject(body) };
+  if (body instanceof URLSearchParams) return raw(new Blob([body.toString()]), ct || 'application/x-www-form-urlencoded;charset=utf-8');
   if (typeof FormData !== 'undefined' && body instanceof FormData) {
     const fields: Array<[string, unknown]> = [];
     const files: FileInput[] = [];
@@ -150,7 +153,10 @@ export async function prepareBody(method: string, body: unknown, headers: Header
     if (isDelete) throw new TypeError('raw bodies cannot be sent with DELETE');
     return { kind: 'raw', data: null, raw: await readStream(body as ReadableStream<Uint8Array>), type: ct || 'application/octet-stream' };
   }
-  if (typeof body === 'object') return { kind: isDelete ? 'none' : 'json', data: body };
+  if (typeof body === 'object') {
+    if (ct !== '' && !isJson) throw new TypeError(`an object body needs a JSON content type, not ${ct}`);
+    return { kind: isDelete ? 'none' : 'json', data: body };
+  }
   throw new TypeError('unsupported body type');
 }
 
