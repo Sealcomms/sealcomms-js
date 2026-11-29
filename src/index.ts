@@ -12,8 +12,8 @@ export type {
 } from './client/client.js';
 export { createSecureFetch, createSealcommsClient } from './client/fetch.js';
 export type { SecureFetch, SecureFetchOptions } from './client/fetch.js';
-export { BindingStore, indexedDbWrapKeyStore, memoryStorage, WRAP_DB, WRAP_STORE, WRAP_RECORD } from './client/storage.js';
-export type { BindingStorageMode, KeyValueStorage, WrapKeyStore, BindingStoreOptions, StoredSession, LoadResult } from './client/storage.js';
+export { BindingStore, indexedDbWrapKeyStore, memoryStorage, defaultLock, WRAP_DB, WRAP_STORE, WRAP_RECORD, WRAP_LOCK } from './client/storage.js';
+export type { BindingStorageMode, KeyValueStorage, WrapKeyStore, BindingStoreOptions, StoredSession, LoadResult, LockFn } from './client/storage.js';
 export {
   DownloadWorkerController,
   registerDownloadWorker,
