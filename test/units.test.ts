@@ -87,6 +87,21 @@ describe('form fields (9.3)', () => {
     expect(t).toEqual({ x: 2 });
   });
 
+  it('rejects prototype-polluting field names and builds null-prototype nodes (regression)', () => {
+    for (const name of ['__proto__[polluted]', 'a[__proto__][polluted]', 'constructor[prototype][polluted]', 'a[constructor]', 'prototype']) {
+      expect(() => formToObject([[name, 'yes']])).toThrow(TypeError);
+    }
+    expect(({} as Record<string, unknown>)['polluted']).toBeUndefined();
+    expect((Object.prototype as Record<string, unknown>)['polluted']).toBeUndefined();
+    const t = Object.create(null) as Record<string, unknown>;
+    setBracketField(t, 'a[b][c]', 1);
+    expect(Object.getPrototypeOf(t['a'])).toBeNull();
+    expect(Object.getPrototypeOf((t['a'] as Record<string, unknown>)['b'])).toBeNull();
+    const plain = formToObject([['a[b]', '1']]);
+    expect(Object.getPrototypeOf(plain)).toBe(Object.prototype);
+    expect(JSON.stringify(plain)).toBe('{"a":{"b":"1"}}');
+  });
+
   it('classifies bodies into carriers', async () => {
     const json = new Headers({ 'content-type': 'application/json' });
     expect(await prepareBody('GET', 'ignored', json)).toEqual({ kind: 'none', data: null });
@@ -109,13 +124,22 @@ describe('form fields (9.3)', () => {
 });
 
 describe('routing helpers', () => {
-  it('matches globs against the full path and the path relative to the API base', () => {
-    const m = new RouteMatcher(['/public/*', 'auth/callback'], '/api');
+  it('matches path patterns against the full path and the path relative to the API base', () => {
+    const m = new RouteMatcher(['/public/**', '/auth/callback', '/files/*/raw'], '/api');
     expect(m.matches('/api/public/x/y')).toBe(true);
-    expect(m.matches('/public/x')).toBe(true);
+    expect(m.matches('/public')).toBe(true);
     expect(m.matches('/api/auth/callback/')).toBe(true);
+    expect(m.matches('/api/files/7/raw')).toBe(true);
+    expect(m.matches('/api/files/7/8/raw')).toBe(false);
     expect(m.matches('/api/v1/notes')).toBe(false);
+    expect(m.matches('/api/publicity')).toBe(false);
     expect(new RouteMatcher([], '/').empty).toBe(true);
+  });
+
+  it('rejects name patterns and invalid patterns in client lists', () => {
+    expect(() => new RouteMatcher(['auth.login'], '/')).toThrow(/path patterns only/);
+    expect(() => new RouteMatcher(['/api/v1/note*'], '/')).toThrow();
+    expect(() => new RouteMatcher([''], '/')).toThrow();
   });
 
   it('joins URLs and derives the audience', () => {

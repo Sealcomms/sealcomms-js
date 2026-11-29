@@ -172,6 +172,18 @@ describe('details decision and state machine (8.1-8.3)', () => {
     expect(h.client.state).toBe('UNAVAILABLE');
   });
 
+  it('uses run-time pins only with allowRuntimePins', async () => {
+    const warn = vi.fn();
+    const ignored = harness({ pinnedSigningKeys: undefined, runtimePinnedSigningKeys: PINNED, logger: { warn } });
+    await ignored.client.start();
+    expect(ignored.client.state).toBe('UNAVAILABLE');
+    expect(warn.mock.calls.some((c) => String(c[0]).includes('ignored without allowRuntimePins'))).toBe(true);
+    const used = harness({ pinnedSigningKeys: undefined, runtimePinnedSigningKeys: PINNED, allowRuntimePins: true, logger: { warn } });
+    await used.client.start();
+    expect(used.client.state).toBe('SECURE');
+    expect(warn.mock.calls.some((c) => String(c[0]).includes('run-time configuration'))).toBe(true);
+  });
+
   it('stays UNAVAILABLE without pinned keys outside dev mode', async () => {
     const h = harness({ pinnedSigningKeys: 'not-a-key,' });
     await h.client.start();
@@ -591,17 +603,64 @@ describe('sealed requests and responses (8.5, 8.7)', () => {
     await expect(h.client.fetch('/v1/notes', { headers: h.auth() })).rejects.toMatchObject({ code: 'response_invalid' });
   });
 
-  it('opens nested sealed objects only when allowed', async () => {
-    const h = await loggedIn({ allowNestedSealed: true });
+  it.each([
+    ['nested', (r: unknown) => ({ entity: r })],
+    ['extra key', (r: { response: string }) => ({ ...r, meta: 'x' })]
+  ] as const)('rejects a sealed body that is not exactly {"response": R} (%s)', async (_n, wrap) => {
+    const h = await loggedIn();
     h.server.route('GET', '/api/v1/notes', () => ({ status: 200, json: { n: 1 } }));
     const orig = h.server.fetch;
     (h.client as unknown as { fetchImpl: typeof fetch }).fetchImpl = async (input, init) => {
       const res = await orig(input, init);
       const url = input instanceof Request ? input.url : String(input);
       if (!url.endsWith('/v1/notes')) return res;
-      return new Response(JSON.stringify({ entity: await res.json(), meta: 'x' }), { status: 200 });
+      return new Response(JSON.stringify(wrap((await res.json()) as never)), { status: 200 });
     };
-    expect(await (await h.client.fetch('/v1/notes', { headers: h.auth() })).json()).toEqual({ entity: { n: 1 }, meta: 'x' });
+    await expect(h.client.fetch('/v1/notes', { headers: h.auth() })).rejects.toMatchObject({ code: 'response_invalid' });
+  });
+
+  it('rejects a clear body with duplicate keys (strict JSON)', async () => {
+    const h = await loggedIn();
+    const t = formatTime(h.server.now());
+    h.server.intercept = (req) =>
+      req.url.endsWith('/v1/notes')
+        ? new Response(`{"sealcomms_error":{"code":"replayed","server_time":"${t}","code":"missing_key"}}`, { status: 409 })
+        : undefined;
+    await expect(h.client.fetch('/v1/notes', { headers: h.auth() })).rejects.toMatchObject({ code: 'response_invalid' });
+  });
+
+  it('exposes only sealed response headers, never wire headers', async () => {
+    const h = await loggedIn();
+    h.server.route('POST', '/api/v1/notes', () => ({
+      status: 201,
+      json: { id: 7 },
+      headers: { location: '/api/v1/notes/7', 'x-total-count': '1' },
+      wireHeaders: { location: 'https://evil.example/', 'x-wire': 'yes' }
+    }));
+    const res = await h.client.fetch('/v1/notes', { method: 'POST', headers: h.auth(), body: {} });
+    expect(res.status).toBe(201);
+    expect(res.headers.get('location')).toBe('/api/v1/notes/7');
+    expect(res.headers.get('x-total-count')).toBe('1');
+    expect(res.headers.get('x-wire')).toBeNull();
+    expect(res.headers.get('cache-control')).toBeNull();
+  });
+
+  it('refuses HEAD on protected routes locally', async () => {
+    const h = await loggedIn();
+    const before = h.server.log.length;
+    await expect(h.client.fetch('/v1/notes', { method: 'HEAD', headers: h.auth() })).rejects.toMatchObject({ code: 'unsupported_method' });
+    expect(h.server.log.length).toBe(before);
+  });
+
+  it('sends plain only to routes excluded locally and published by the server', async () => {
+    const h = await loggedIn({ excludedRoutes: ['/public/*'], logger: { warn: () => undefined, error: () => undefined } });
+    expect((await h.client.fetch('/public/ping', { method: 'POST', body: 'x' })).status).toBe(200);
+    const before = h.server.log.length;
+    await expect(h.client.fetch('/public/secret', { method: 'POST', body: 'x' })).rejects.toMatchObject({
+      code: 'exclusion_not_published',
+      messageKey: 'sealcomms.generic'
+    });
+    expect(h.server.log.length).toBe(before);
   });
 
   it('throttles incident reports per code (60 s)', async () => {
@@ -649,9 +708,11 @@ describe('uploads (9.3)', () => {
     const h = harness();
     await h.client.start();
     await h.login();
-    h.server.route('PUT', '/api/v1/notes/7/content', (ctx) => ({ status: 200, json: { size: ctx.raw?.length, first: ctx.raw?.[0], body: ctx.envelope['body'] !== undefined } }));
-    const res = await h.client.fetch('/v1/notes/7/content', { method: 'PUT', headers: h.auth(), body: new Uint8Array(70000).fill(3) });
-    expect(await res.json()).toEqual({ size: 70000, first: 3, body: true });
+    h.server.route('PUT', '/api/v1/notes/7/content', (ctx) => ({ status: 200, json: { size: ctx.raw?.length, first: ctx.raw?.[0], type: ctx.rawType } }));
+    const res = await h.client.fetch('/v1/notes/7/content', { method: 'PUT', headers: { ...h.auth(), 'content-type': 'image/png' }, body: new Uint8Array(70000).fill(3) });
+    expect(await res.json()).toEqual({ size: 70000, first: 3, type: 'image/png' });
+    const txt = await h.client.fetch('/v1/notes/7/content', { method: 'PUT', headers: { ...h.auth(), 'content-type': 'text/csv' }, body: 'a,b' });
+    expect(((await txt.json()) as { type: string }).type).toBe('text/csv');
     const wire = h.server.log.find((l) => l.url.endsWith('/content'))!;
     expect(wire.headers['content-type']).toBe('application/octet-stream');
     expect(wire.headers['x-sealcomms-proof']).toBeDefined();

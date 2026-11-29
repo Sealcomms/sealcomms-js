@@ -16,6 +16,8 @@ import {
   openBlocks,
   openRequestPayload,
   publicKeyFromSecret,
+  paramsString,
+  exclusionsDigest,
   randomBytes,
   sealBlocks,
   sealResponse,
@@ -46,12 +48,13 @@ export interface RouteContext {
   query: string;
   files: Record<string, { field: string; name: string; type: string; bytes: Uint8Array }>;
   raw: Uint8Array | null;
+  rawType: string | null;
   sessionId: string | null;
   envelope: Record<string, unknown>;
 }
 
 export type RouteResult =
-  | { status?: number; json?: unknown; headers?: Record<string, string> }
+  | { status?: number; json?: unknown; headers?: Record<string, string>; wireHeaders?: Record<string, string> }
   | { file: { name: string | null; type: string; bytes: Uint8Array; etag?: string } };
 
 export interface ServerLogEntry {
@@ -76,7 +79,9 @@ export class FakeServer {
   routes = new Map<string, (ctx: RouteContext) => RouteResult | Promise<RouteResult>>();
   handshakeRoutes = new Set<string>(['/api/v1/auth/login']);
   loginRoutes = new Set<string>(['/api/v1/auth/login']);
-  excluded = new Set<string>(['/api/public/ping']);
+  excluded = new Set<string>(['/api/public/ping', '/api/public/secret']);
+  /** Published exclusions (browser-facing path patterns). */
+  published: string[] = ['/api/public/ping'];
   sessions = new Map<string, Uint8Array>();
   handshakes = new Map<string, { secret: Uint8Array; expires: number }>();
   nonces = new Set<string>();
@@ -147,8 +152,11 @@ export class FakeServer {
       d['public_key'] = pub;
       d['signing_key_id'] = signer ? keyId(signer.subarray(32)) : '';
       d['signing_keys'] = signer ? [SIGNING_CURRENT.public_key_b64, SIGNING_NEXT.public_key_b64] : [];
-      d['params'] = { block_size: BLOCK_SIZE, segment_size: this.segmentSize, parallel_segments: this.parallel, window_minutes: 1, nonce_bytes: 24, replay_ttl: 180 };
+      d['params'] = { block_size: BLOCK_SIZE, segment_size: this.segmentSize, parallel_segments: this.parallel, window_minutes: 1, nonce_bytes: 24, replay_ttl: 240 };
+      d['excluded_routes'] = [...this.published];
     }
+    const ps = this.state === 'secure' ? paramsString(d['params'] as never) : '';
+    const ex = this.state === 'secure' ? exclusionsDigest(this.published) : '';
     if (signer && !this.omitStatement) {
       const at = formatTime(signedAt);
       d['statement'] = {
@@ -157,8 +165,10 @@ export class FakeServer {
         public_key: pub,
         signed_at: at,
         audience,
+        params: ps,
+        exclusions: ex,
         signing_key_id: keyId(signer.subarray(32)),
-        signature: signDetached(detailsMessage(this.state, kid, pub, at, audience), signer)
+        signature: signDetached(detailsMessage(this.state, kid, pub, at, audience, ps, ex), signer)
       };
     }
     return { sealcomms: d };
@@ -184,6 +194,7 @@ export class FakeServer {
       return this.json(200, { plain: true, path, method: req.method, body: req.body ? await req.text() : null });
     }
     if (this.state === 'misconfigured') return this.error('misconfigured');
+    if (req.method === 'HEAD') return this.error('unsupported_method');
     const forced = this.failNext.shift();
     if (forced) return this.error(forced);
     return this.protectedRoute(req, url, path);
@@ -294,8 +305,11 @@ export class FakeServer {
       }
     }
     let rawPlain: Uint8Array | null = null;
+    let rawType: string | null = null;
     if (raw) {
-      const desc = env['body'] as { prefix: string; block_size: number; size: number } | undefined;
+      const desc = env['body'] as { prefix: string; block_size: number; size: number; type: string } | undefined;
+      if (desc && (typeof desc.type !== 'string' || desc.type === '')) return this.error('file_manifest');
+      rawType = desc?.type ?? null;
       if (!desc || method === 'GET' || method === 'HEAD' || method === 'DELETE') return this.error('plain_body');
       const prefix = fromBase64(desc.prefix)!;
       try {
@@ -307,7 +321,7 @@ export class FakeServer {
 
     const handler = this.routes.get(`${String(env['method']).toUpperCase()} ${normalizePath(String(env['path']))}`) ?? this.routes.get(`${method} ${path}`);
     const result: RouteResult = handler
-      ? await handler({ data: env['data'], query: String(env['query']), files, raw: rawPlain, sessionId, envelope: env })
+      ? await handler({ data: env['data'], query: String(env['query']), files, raw: rawPlain, rawType, sessionId, envelope: env })
       : { status: 404, json: { message: 'Not found' } };
     const rid = toBase64(opened.nonce);
     const sealNow = this.now();
@@ -347,9 +361,17 @@ export class FakeServer {
       const token = (result.json as { token?: string }).token;
       if (token) this.sessions.set(token, binding);
     }
-    const sealed = sealResponse(binding, sealNow, { rid, method: String(env['method']), path: String(env['path']), status, data: result.json ?? null });
+    // Allowlisted host headers are sealed into the envelope; `wireHeaders` stay on the wire (unauthenticated).
+    const sealed = sealResponse(binding, sealNow, {
+      rid,
+      method: String(env['method']),
+      path: String(env['path']),
+      status,
+      headers: result.headers ?? {},
+      data: result.json ?? null
+    });
     // Sealed JSON always travels as HTTP 200; the host status is inside the envelope (5.5).
-    return this.json(200, { response: sealed.payload }, result.headers ?? {});
+    return this.json(200, { response: sealed.payload }, result.wireHeaders ?? {});
   }
 }
 

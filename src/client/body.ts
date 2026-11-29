@@ -15,27 +15,33 @@ export type PreparedBody =
   | { kind: 'none'; data: unknown }
   | { kind: 'json'; data: unknown }
   | { kind: 'multipart'; data: unknown; files: FileInput[] }
-  | { kind: 'raw'; data: unknown; raw: Blob };
+  | { kind: 'raw'; data: unknown; raw: Blob; type: string };
 
 const BODYLESS = new Set(['GET', 'HEAD']);
 
+const FORBIDDEN_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
+
+type Node = Record<string, unknown> | unknown[];
+
+function blank(): Record<string, unknown> {
+  return Object.create(null) as Record<string, unknown>;
+}
+
 /**
  * Sets `value` at a bracket-notation path: `a[b][]` builds nested objects and a trailing `[]` appends.
- * Numeric keys index arrays; other keys index objects.
+ * Nested objects have a null prototype; the segments `__proto__`, `constructor` and `prototype` are
+ * rejected with a TypeError (no prototype pollution).
  */
 export function setBracketField(target: Record<string, unknown>, name: string, value: unknown): void {
   const m = /^([^[\]]+)((?:\[[^[\]]*\])*)$/.exec(name);
-  if (!m) {
-    target[name] = value;
-    return;
-  }
-  const keys = [m[1]!, ...Array.from(m[2]!.matchAll(/\[([^[\]]*)\]/g), (x) => x[1]!)];
+  const keys = m ? [m[1]!, ...Array.from(m[2]!.matchAll(/\[([^[\]]*)\]/g), (x) => x[1]!)] : [name];
+  for (const k of keys) if (FORBIDDEN_SEGMENTS.has(k)) throw new TypeError(`form field name segment ${JSON.stringify(k)} is not allowed`);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let node: any = target;
   for (let i = 0; i < keys.length; i++) {
     const key = keys[i]!;
     const last = i === keys.length - 1;
-    const fresh = (): unknown => (keys[i + 1] === '' ? [] : {});
+    const fresh = (): Node => (keys[i + 1] === '' ? [] : blank());
     if (key === '' && Array.isArray(node)) {
       if (last) node.push(value);
       else {
@@ -46,21 +52,33 @@ export function setBracketField(target: Record<string, unknown>, name: string, v
       continue;
     }
     const k = key === '' ? String(Object.keys(node).length) : key;
+    const own = Object.prototype.hasOwnProperty.call(node, k);
     if (last) {
-      node[k] = value;
+      Object.defineProperty(node, k, { value, enumerable: true, writable: true, configurable: true });
       return;
     }
-    const existing = node[k];
+    const existing = own ? node[k] : undefined;
     const wantArray = keys[i + 1] === '';
-    if (typeof existing !== 'object' || existing === null || Array.isArray(existing) !== wantArray) node[k] = fresh();
+    if (typeof existing !== 'object' || existing === null || Array.isArray(existing) !== wantArray) {
+      Object.defineProperty(node, k, { value: fresh(), enumerable: true, writable: true, configurable: true });
+    }
     node = node[k];
   }
 }
 
+/** Deep copy into plain objects (only own data properties are kept). */
+function toPlain(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(toPlain);
+  if (typeof v === 'object' && v !== null && !(typeof Blob !== 'undefined' && v instanceof Blob)) {
+    return Object.fromEntries(Object.keys(v).map((k) => [k, toPlain((v as Record<string, unknown>)[k])]));
+  }
+  return v;
+}
+
 export function formToObject(entries: Iterable<[string, unknown]>): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
+  const out = blank();
   for (const [k, v] of entries) setBracketField(out, k, v);
-  return out;
+  return toPlain(out) as Record<string, unknown>;
 }
 
 function isBlob(v: unknown): v is Blob {
@@ -101,7 +119,7 @@ export async function prepareBody(method: string, body: unknown, headers: Header
       }
     }
     if (isDelete) return { kind: 'none', data: body };
-    return { kind: 'raw', data: null, raw: new Blob([body]) };
+    return { kind: 'raw', data: null, raw: new Blob([body]), type: ct || 'text/plain;charset=utf-8' };
   }
   if (body instanceof URLSearchParams) return { kind: isDelete ? 'none' : 'json', data: formToObject(body) };
   if (typeof FormData !== 'undefined' && body instanceof FormData) {
@@ -121,16 +139,16 @@ export async function prepareBody(method: string, body: unknown, headers: Header
   }
   if (isBlob(body)) {
     if (isDelete) throw new TypeError('raw bodies cannot be sent with DELETE');
-    return { kind: 'raw', data: null, raw: body };
+    return { kind: 'raw', data: null, raw: body, type: body.type || ct || 'application/octet-stream' };
   }
   if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) {
     if (isDelete) throw new TypeError('raw bodies cannot be sent with DELETE');
     const view = body instanceof ArrayBuffer ? new Uint8Array(body) : new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
-    return { kind: 'raw', data: null, raw: new Blob([view.slice() as BlobPart]) };
+    return { kind: 'raw', data: null, raw: new Blob([view.slice() as BlobPart]), type: ct || 'application/octet-stream' };
   }
   if (typeof ReadableStream !== 'undefined' && body instanceof ReadableStream) {
     if (isDelete) throw new TypeError('raw bodies cannot be sent with DELETE');
-    return { kind: 'raw', data: null, raw: await readStream(body as ReadableStream<Uint8Array>) };
+    return { kind: 'raw', data: null, raw: await readStream(body as ReadableStream<Uint8Array>), type: ct || 'application/octet-stream' };
   }
   if (typeof body === 'object') return { kind: isDelete ? 'none' : 'json', data: body };
   throw new TypeError('unsupported body type');

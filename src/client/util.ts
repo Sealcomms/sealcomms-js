@@ -1,31 +1,33 @@
 // Route matching, URL handling, notices and timers for the client.
 import { DEFAULT_MESSAGES, type MessageKey } from '../core/errors.js';
-
-export function globToRegExp(glob: string): RegExp {
-  const esc = glob.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
-  return new RegExp(`^${esc}$`);
-}
+import { PathPatternList } from '../core/patterns.js';
+import { normalizePath } from '../core/query.js';
 
 function withSlash(p: string): string {
   return p.startsWith('/') ? p : `/${p}`;
 }
 
-/** Matches a path against route globs, both as the full path and relative to the API base path. */
+/**
+ * Matches a browser path against path patterns (4.6), both as the full path and relative to the API
+ * base path. Invalid patterns and name patterns throw at construction.
+ */
 export class RouteMatcher {
-  private readonly patterns: RegExp[];
-  constructor(globs: readonly string[] | undefined, private readonly basePath: string) {
-    this.patterns = (globs ?? []).filter((g) => typeof g === 'string' && g !== '').map((g) => globToRegExp(withSlash(g)));
+  private readonly list: PathPatternList;
+  constructor(patterns: readonly string[] | undefined, private readonly basePath: string, what = 'route list') {
+    this.list = new PathPatternList(patterns, what);
   }
 
   get empty(): boolean {
-    return this.patterns.length === 0;
+    return this.list.empty;
   }
 
-  matches(pathname: string): boolean {
-    const candidates = [pathname];
-    const base = this.basePath.replace(/\/+$/, '');
-    if (base && (pathname === base || pathname.startsWith(`${base}/`))) candidates.push(withSlash(pathname.slice(base.length)));
-    return this.patterns.some((re) => candidates.some((c) => re.test(c) || re.test(c.replace(/\/+$/, '') || '/')));
+  matches(pathname: string, fullOnly = false): boolean {
+    const full = normalizePath(pathname);
+    if (this.list.matches(full)) return true;
+    if (fullOnly) return false;
+    const base = normalizePath(this.basePath);
+    if (base !== '/' && (full === base || full.startsWith(`${base}/`))) return this.list.matches(normalizePath(withSlash(full.slice(base.length))));
+    return false;
   }
 }
 

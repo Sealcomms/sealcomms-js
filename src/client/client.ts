@@ -14,6 +14,9 @@ import {
 import { openBlocks } from '../core/blocks.js';
 import { contentDisposition } from '../core/http.js';
 import { SealcommsError, messageKeyFor, parseMechanismError, type MessageKey } from '../core/errors.js';
+import { parseStrictJson } from '../core/json.js';
+import { plainAllowed } from '../core/patterns.js';
+import { normalizePath } from '../core/query.js';
 import { BindingStore, type BindingStorageMode, type KeyValueStorage, type WrapKeyStore } from './storage.js';
 import { Notifier, RouteMatcher, browserAudience, joinUrl, resolveBase, safePath, type Translate } from './util.js';
 import { manifestEntry, newPrefix, prepareBody, sealFile, type PreparedBody } from './body.js';
@@ -82,8 +85,13 @@ export interface SealcommsClientOptions {
   autoRefresh?: boolean;
   /** Clock in milliseconds. Default Date.now. */
   now?: () => number;
-  /** Open sealed objects found one level down (8.5 step 5). Default false. */
-  allowNestedSealed?: boolean;
+  /**
+   * Pinned keys read from run-time configuration. Ignored (with a warning) unless `allowRuntimePins` is
+   * true; voids the BFF-compromise guarantee of 2.4. Prefer `pinnedSigningKeys` fixed at build time.
+   */
+  runtimePinnedSigningKeys?: string | readonly string[];
+  /** Explicit opt-in for `runtimePinnedSigningKeys`. Default false. */
+  allowRuntimePins?: boolean;
   /**
    * Headers that authenticate the mechanism's own session requests (incident reports of 5.4), e.g. the
    * bearer token. Cookie sessions need nothing beyond `credentials`.
@@ -144,7 +152,7 @@ interface Exchange {
 
 type ReadOutcome =
   | { kind: 'sealed'; response: Response; data: unknown }
-  | { kind: 'segment'; response: Response; descriptor: unknown; minuteKey: Uint8Array }
+  | { kind: 'segment'; response: Response; descriptor: unknown; headers: Record<string, string>; minuteKey: Uint8Array }
   | { kind: 'mechanism'; code: string; serverTime: number | null; status: number };
 
 interface SegmentResult {
@@ -199,7 +207,13 @@ export class SealcommsClient {
     const audience = options.audience ?? browserAudience();
     if (!audience) throw new TypeError('audience is required outside browsers');
     this.audience = audience.toLowerCase();
-    this.pinnedKeys = parsePinnedKeys(options.pinnedSigningKeys);
+    if (options.runtimePinnedSigningKeys !== undefined && options.allowRuntimePins === true) {
+      this.pinnedKeys = parsePinnedKeys(options.runtimePinnedSigningKeys);
+      this.warn('sealcomms: pinned keys taken from run-time configuration (allowRuntimePins); a BFF that serves the page can change them');
+    } else {
+      if (options.runtimePinnedSigningKeys !== undefined) this.warn('sealcomms: runtimePinnedSigningKeys ignored without allowRuntimePins');
+      this.pinnedKeys = parsePinnedKeys(options.pinnedSigningKeys);
+    }
     this.dev = options.dev === true;
     const f = options.fetch ?? globalThis.fetch;
     if (typeof f !== 'function') throw new TypeError('fetch is not available');
@@ -207,9 +221,9 @@ export class SealcommsClient {
     this.nowMs = options.now ?? (() => Date.now());
     this.endpoints = { ...DEFAULT_ENDPOINTS, ...(options.endpoints ?? {}) };
     const basePath = this.base.pathname;
-    this.excluded = new RouteMatcher(options.excludedRoutes, basePath);
-    this.handshakeRoutes = new RouteMatcher(options.handshakeRoutes, basePath);
-    this.loginRoutes = new RouteMatcher(options.loginRoutes ?? options.handshakeRoutes, basePath);
+    this.excluded = new RouteMatcher(options.excludedRoutes, basePath, 'excludedRoutes');
+    this.handshakeRoutes = new RouteMatcher(options.handshakeRoutes, basePath, 'handshakeRoutes');
+    this.loginRoutes = new RouteMatcher(options.loginRoutes ?? options.handshakeRoutes, basePath, 'loginRoutes');
     this.endpointPaths = new Set(Object.values(this.endpoints).map((p) => new URL(this.endpointUrl(p)).pathname));
     const storage = options.storage ?? (globalThis as { localStorage?: KeyValueStorage }).localStorage;
     if (!storage) throw new TypeError('storage is required when localStorage is unavailable');
@@ -319,10 +333,22 @@ export class SealcommsClient {
   /** Sealed fetch: same contract as fetch; mechanism failures reject with SealcommsError. */
   async fetch(input: RequestInfo | URL, init: SealcommsRequestInit = {}): Promise<Response> {
     const req = await this.normalizeRequest(input, init);
-    if (this.isOutside(req.url)) {
-      const target = typeof Request !== 'undefined' && input instanceof Request ? input : req.url.href;
-      return this.fetchImpl(target, stripCustom(init) as RequestInit);
+    const target = typeof Request !== 'undefined' && input instanceof Request ? input : req.url.href;
+    if (this.isOutside(req.url)) return this.fetchImpl(target, stripCustom(init) as RequestInit);
+    if (this.excluded.matches(req.url.pathname)) {
+      await this.ensureReady(false);
+      if (this._state === 'PLAIN') return this.fetchImpl(target, stripCustom(init) as RequestInit);
+      if (this._state !== 'SECURE') throw this.refuse('unavailable');
+      if (this.publishedAllows(req.url.pathname)) return this.fetchImpl(target, stripCustom(init) as RequestInit);
+      const logger = this.options.logger ?? (globalThis.console as Logger | undefined);
+      try {
+        (logger?.error ?? logger?.warn)?.call(logger, `sealcomms: ${req.url.pathname} is excluded locally but not in the server's published exclusions; refused`);
+      } catch {
+        /* ignore */
+      }
+      throw this.refuse('exclusion_not_published', 'sealcomms.generic');
     }
+    if (req.method === 'HEAD') throw this.refuse('unsupported_method', 'sealcomms.generic');
     const isHandshake = this.handshakeRoutes.matches(req.url.pathname);
     await this.ensureReady(isHandshake);
     const state = this._state;
@@ -403,7 +429,7 @@ export class SealcommsClient {
         cache: 'no-store',
         credentials: this.options.credentials
       });
-      if (res.status === 200) answer = await res.json();
+      if (res.status === 200) answer = strictDetails(new Uint8Array(await res.arrayBuffer()));
     } catch {
       answer = null;
     }
@@ -502,7 +528,13 @@ export class SealcommsClient {
 
   private isOutside(url: URL): boolean {
     if (url.origin !== this.base.origin) return true;
-    return this.endpointPaths.has(url.pathname) || this.excluded.matches(url.pathname);
+    return this.endpointPaths.has(url.pathname);
+  }
+
+  /** The verified (or dev-mode) published exclusions of the current answer allow plain sending. */
+  private publishedAllows(pathname: string): boolean {
+    const published = this.good?.decision.excludedRoutes ?? [];
+    return plainAllowed({ local: ['/**'], published, path: normalizePath(pathname) });
   }
 
   private pagePath(): string | undefined {
@@ -736,7 +768,7 @@ export class SealcommsClient {
       const prefix = newPrefix(randomBytes);
       const sealed = sealRequest(binding, now, {
         ...base,
-        body: { prefix: toBase64(prefix), block_size: BLOCK_SIZE, size: p.raw.size },
+        body: { prefix: toBase64(prefix), block_size: BLOCK_SIZE, size: p.raw.size, type: p.type || 'application/octet-stream' },
         data: p.data
       });
       headers.set('x-sealcomms-proof', sealed.payload);
@@ -769,40 +801,23 @@ export class SealcommsClient {
         await res.body?.cancel().catch(() => undefined);
         throw this.clientFailure('response_invalid', ex);
       }
-      return { kind: 'segment', response: res, descriptor: opened.envelope['file'], minuteKey: opened.minuteKey };
+      return { kind: 'segment', response: res, descriptor: opened.envelope['file'], headers: opened.headers, minuteKey: opened.minuteKey };
     }
-    const text = await res.text();
+    const bytes = new Uint8Array(await res.arrayBuffer());
     let body: unknown;
     try {
-      body = text === '' ? undefined : JSON.parse(text);
+      body = bytes.length === 0 ? undefined : parseStrictJson(bytes).value;
     } catch {
       body = undefined;
     }
-    if (isPlainObject(body) && typeof body['response'] === 'string') {
+    // Only a top-level {"response": R} with no other key is a sealed body (8.5 step 5).
+    if (isPlainObject(body) && typeof body['response'] === 'string' && Object.keys(body).length === 1) {
       const opened = openResponsePayload(binding, body['response'], now, res.status, ctx);
       if (!opened.ok) throw this.clientFailure(opened.error, ex);
       wipe(opened.minuteKey);
-      const response = sealedToResponse(res, opened.status, opened.data);
+      const response = sealedToResponse(opened.status, opened.headers, opened.data);
       if (!response) throw this.clientFailure('response_invalid', ex);
       return { kind: 'sealed', response, data: opened.data };
-    }
-    if (this.options.allowNestedSealed && isPlainObject(body)) {
-      const out: Record<string, unknown> = { ...body };
-      let found: number | null = null;
-      for (const [k, v] of Object.entries(body)) {
-        if (isPlainObject(v) && typeof v['response'] === 'string') {
-          const opened = openResponsePayload(binding, v['response'], now, res.status, ctx);
-          if (!opened.ok) throw this.clientFailure(opened.error, ex);
-          wipe(opened.minuteKey);
-          out[k] = opened.data;
-          found ??= opened.status;
-        }
-      }
-      if (found !== null) {
-        const response = sealedToResponse(res, found, out);
-        if (!response) throw this.clientFailure('response_invalid', ex);
-        return { kind: 'sealed', response, data: out };
-      }
     }
     const mech = parseMechanismError(body);
     if (mech) return { kind: 'mechanism', code: mech.code, serverTime: mech.serverTime, status: res.status };
@@ -822,7 +837,7 @@ export class SealcommsClient {
     if (d.segment_size !== this.params.segment_size || d.segment_size % BLOCK_SIZE !== 0) return null;
     if (d.first_block !== (n * d.segment_size) / BLOCK_SIZE) return null;
     if (d.segments !== Math.max(1, Math.ceil(d.size / d.segment_size))) return null;
-    if (typeof d.type !== 'string' || typeof d.etag !== 'string' || (d.name !== null && typeof d.name !== 'string')) return null;
+    if (typeof d.type !== 'string' || typeof d.etag !== 'string' || !/^[\x21-\x7e]{1,128}$/.test(d.etag) || (d.name !== null && typeof d.name !== 'string')) return null;
     const prefix = fromBase64(d.prefix);
     if (!prefix || prefix.length !== 16) return null;
     if (first && (first.etag !== d.etag || first.segments !== d.segments || first.size !== d.size || first.name !== d.name)) return null;
@@ -908,15 +923,16 @@ export class SealcommsClient {
   private async assembleTransparent(
     ex: Exchange,
     binding: Uint8Array,
-    out: { response: Response; descriptor: unknown; minuteKey: Uint8Array },
+    out: { response: Response; descriptor: unknown; headers: Record<string, string>; minuteKey: Uint8Array },
     _now: number
   ): Promise<Response> {
+    const sealedHeaders = out.headers;
     const r0 = await this.openSegment(out, 0, null, ex);
     const d = r0.descriptor;
     if (d.size >= (this.options.largeDownloadBytes ?? LARGE_DOWNLOAD_BYTES)) this.notifier.notify('sealcomms.download_unsupported');
     const parts: Uint8Array[] = [r0.plain];
     await this.remainingSegments(ex, binding, d, parts);
-    const headers = new Headers();
+    const headers = new Headers(sealedHeaders);
     headers.set('content-type', d.type || 'application/octet-stream');
     headers.set('content-length', String(d.size));
     headers.set('content-disposition', contentDisposition(d.name));
@@ -981,7 +997,7 @@ export class SealcommsClient {
   async segmentClearAnswer(req: SegmentRequest, status: number, text: string | undefined, attempt: number): Promise<{ retry: number } | { code: string }> {
     let body: unknown;
     try {
-      body = text ? JSON.parse(text) : undefined;
+      body = text ? parseStrictJson(text).value : undefined;
     } catch {
       body = undefined;
     }
@@ -1046,16 +1062,33 @@ function stripCustom(init: SealcommsRequestInit): RequestInit {
 
 /**
  * Builds the response the application sees: the authoritative envelope status (the wire status is
- * always 200) and `data` as JSON; an empty body for 204/205/304. Returns null for statuses a fetch
- * Response cannot carry (1xx).
+ * always 200), only the sealed envelope headers (never wire headers), and `data` as JSON; an empty body
+ * for 204/205/304. Returns null for statuses a fetch Response cannot carry (1xx).
  */
-function sealedToResponse(res: Response, status: number, data: unknown): Response | null {
+function sealedToResponse(status: number, sealedHeaders: Record<string, string>, data: unknown): Response | null {
   if (status < 200 || status > 599) return null;
-  const headers = new Headers(res.headers);
-  for (const h of ['content-type', 'content-length', 'content-encoding', 'transfer-encoding', 'x-sealcomms-envelope']) headers.delete(h);
+  const headers = new Headers();
+  for (const [k, v] of Object.entries(sealedHeaders)) {
+    try {
+      headers.append(k, v);
+    } catch {
+      return null;
+    }
+  }
   const nullBody = NULL_BODY_STATUS.has(status);
   if (!nullBody) headers.set('content-type', 'application/json');
   return new Response(nullBody ? null : JSON.stringify(data ?? null), { status, headers });
+}
+
+/** Parses a details answer strictly; null when invalid or when a `params` value is not an integer literal. */
+function strictDetails(bytes: Uint8Array): unknown {
+  try {
+    const j = parseStrictJson(bytes);
+    for (const p of j.nonIntegers) if (p.startsWith('/sealcomms/params/')) return null;
+    return j.value;
+  } catch {
+    return null;
+  }
 }
 
 export function messageFor(code: string): MessageKey {
