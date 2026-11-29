@@ -4,6 +4,7 @@ import { routeSignature, routeString, splitPayload, NONCE_BYTES } from '../core/
 import { formatTime, fromBase64, isPlainObject, minuteId, toBase64 } from '../core/encoding.js';
 import { mechanismErrorBody, SERVER_ERROR_STATUS } from '../core/errors.js';
 import { normalizePath } from '../core/query.js';
+import { withinLimits } from '../core/patterns.js';
 import { formatIp, isTrusted, parseIp, parseTrustedProxies } from '../core/clientip.js';
 
 export const CLIENT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -126,7 +127,7 @@ export function extractNonce(headers: Headers, body?: string | Uint8Array | Arra
 }
 
 /** A clear mechanism error body (5.6) answered by the BFF itself. */
-export function mechanismErrorResponse(code: 'misconfigured' | 'invalid_payload', now: number = Date.now()): Response {
+export function mechanismErrorResponse(code: 'misconfigured' | 'invalid_payload' | 'route_too_long', now: number = Date.now()): Response {
   return new Response(mechanismErrorBody(code, formatTime(now / 1000)), {
     status: SERVER_ERROR_STATUS[code],
     headers: { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-sealcomms-error': code }
@@ -182,6 +183,19 @@ export function forwardedFrom(request: Request, explicit: ForwardedInfo = {}, tr
   return out;
 }
 
+let warnedNoPeer = false;
+
+/** Without a known socket peer the BFF cannot send `x-forwarded-for` (M4); warn once. */
+function warnNoPeer(trust: ForwardedTrust | undefined, explicit: ForwardedInfo | undefined): void {
+  if (warnedNoPeer || trust?.peer || explicit?.for) return;
+  warnedNoPeer = true;
+  try {
+    console.warn('sealcomms bff: no socket peer given (trust.peer); x-forwarded-for cannot be sent and the API will key all users on the BFF');
+  } catch {
+    /* ignore */
+  }
+}
+
 function formatPeer(peer: string): string {
   const b = parseIp(peer);
   return b ? formatIp(b) : peer.trim();
@@ -233,6 +247,11 @@ export function prepareApiHeaders(input: PrepareInput): PrepareResult {
   stripRouteHeaders(headers);
   for (const h of [...HOP_BY_HOP, ...FORWARDING]) headers.delete(h);
   if (input.forwarded) applyForwarded(headers, input.forwarded);
+  const pathOf = (u: string | URL) => normalizePath(typeof u === 'string' && !/^[a-z][a-z0-9+.-]*:/i.test(u) ? u.split('?')[0]! : new URL(u).pathname);
+  // Limits first (4.6): an oversized path is refused before anything else, in constant time per byte.
+  if (!withinLimits('path', pathOf(input.browserUrl)) || !withinLimits('path', pathOf(input.apiUrl))) {
+    return { ok: false, response: mechanismErrorResponse('route_too_long') };
+  }
   if (input.excluded) return { ok: true, headers, signed: false };
   const nonce = extractNonce(input.headers, input.body);
   if (nonce.kind === 'invalid') return { ok: false, response: mechanismErrorResponse('invalid_payload') };
@@ -308,7 +327,7 @@ export async function forwardRequest(request: Request, options: ForwardOptions):
     apiUrl,
     headers: request.headers,
     body: jsonBody,
-    forwarded: forwardedFrom(request, options.forwarded, options.trust),
+    forwarded: (warnNoPeer(options.trust, options.forwarded), forwardedFrom(request, options.forwarded, options.trust)),
     excluded: typeof options.excluded === 'function' ? options.excluded(browserUrl, method) : options.excluded === true
   });
   if (!prepared.ok) {
@@ -336,6 +355,7 @@ export async function proxyMechanismEndpoint(
 ): Promise<Response> {
   const headers = stripRouteHeaders(new Headers(request.headers));
   for (const h of [...HOP_BY_HOP, ...FORWARDING]) headers.delete(h);
+  warnNoPeer(options.trust, options.forwarded);
   applyForwarded(headers, forwardedFrom(request, options.forwarded, options.trust));
   headers.set('cache-control', 'no-store');
   const method = request.method.toUpperCase();

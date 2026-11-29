@@ -12,6 +12,7 @@ import {
   routeOf
 } from '../src/bff/index.js';
 import { SealcommsClient, memoryStorage } from '../src/index.js';
+import { bffRouteAllowed } from '../src/core/index.js';
 import { toBase64 } from '../src/core/index.js';
 import { AUDIENCE, FakeServer, PINNED } from './helpers/fake-server.js';
 import { loadVector } from './helpers/vectors.js';
@@ -206,6 +207,45 @@ describe('API header preparation (10.3, 10.5, 10.7)', () => {
     });
     expect(seen!.get('x-forwarded-for')).toBe('203.0.113.9');
     expect(seen!.get('x-forwarded-host')).toBe('app.example.test');
+  });
+
+  it('refuses oversized browser or API paths with 414 route_too_long', async () => {
+    const long = `/bff/${'x'.repeat(2100)}`;
+    const r = prepareApiHeaders({ signer, browserMethod: 'GET', browserUrl: long, apiUrl: 'http://a/b', headers: new Headers({ 'x-sealcomms-proof': PAYLOAD }) });
+    expect(!r.ok && r.response.status).toBe(414);
+    expect(!r.ok && r.response.headers.get('x-sealcomms-error')).toBe('route_too_long');
+    const deep = prepareApiHeaders({ signer, browserMethod: 'GET', browserUrl: '/b', apiUrl: `http://a/${'s/'.repeat(70)}`, headers: new Headers() });
+    expect(!deep.ok && deep.response.status).toBe(414);
+  });
+
+  it('does not block the event loop on pathological routes', async () => {
+    const v = loadVector('route-patterns.json');
+    const mappings = v.pathological.map((c: { pattern: string }) => ({ browser: `GET ${c.pattern}`, api: `GET ${c.pattern}` }));
+    let ticks = 0;
+    const timer = setInterval(() => ticks++, 1);
+    const t0 = performance.now();
+    for (let i = 0; i < 2000; i++) {
+      for (const c of v.pathological) {
+        bffRouteAllowed(mappings, { method: 'GET', path: c.subject }, { method: 'GET', path: c.subject });
+        prepareApiHeaders({ signer, browserMethod: 'GET', browserUrl: c.subject, apiUrl: `http://a${c.subject}`, headers: new Headers({ 'x-sealcomms-proof': PAYLOAD }) });
+      }
+      if (i % 200 === 0) await new Promise((r) => setTimeout(r, 0));
+    }
+    const elapsed = performance.now() - t0;
+    clearInterval(timer);
+    expect(elapsed).toBeLessThan(2000);
+    expect(ticks).toBeGreaterThan(0);
+    // A 2049-byte path is refused without matching.
+    const tooLong = `/a/${'a/'.repeat(1023)}b`;
+    const t1 = performance.now();
+    for (let i = 0; i < 1000; i++) prepareApiHeaders({ signer, browserMethod: 'GET', browserUrl: tooLong, apiUrl: 'http://a/b', headers: new Headers() });
+    expect(performance.now() - t1).toBeLessThan(1000);
+  });
+
+  it('sends the socket peer as x-forwarded-for when the peer is not trusted', () => {
+    const req = new Request('https://bff.example.test/x', { headers: { 'x-forwarded-for': '1.1.1.1' } });
+    const f = forwardedFrom(req, {}, { trustForwardedHeaders: true, trustedProxies: ['10.0.0.0/8'], peer: '::ffff:203.0.113.9' });
+    expect(f.for).toBe('203.0.113.9');
   });
 
   it('answers 400 invalid_payload for an undecodable sealed carrier', () => {
