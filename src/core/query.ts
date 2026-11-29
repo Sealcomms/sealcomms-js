@@ -1,6 +1,6 @@
 // Path and query rules of 6.8 and 7.3.
 
-/** Trailing "/" removed unless the path is "/"; percent-encoding and case untouched. */
+/** Every trailing "/" removed; a path of only slashes becomes "/". Inner slashes, percent-encoding and case untouched (6.8). */
 export function normalizePath(path: string): string {
   let p = path === '' ? '/' : path;
   while (p.length > 1 && p.endsWith('/')) p = p.slice(0, -1);

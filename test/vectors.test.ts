@@ -37,7 +37,10 @@ import {
   toBase64,
   BlockStreamOpener,
   splitPayload,
-  blockNonce
+  blockNonce,
+  normalizePath,
+  segmentBounds,
+  checkManifest
 } from '../src/core/index.js';
 import { VECTOR_FILES, b64, hex, loadVector, pattern, unb64, unhex } from './helpers/vectors.js';
 
@@ -198,13 +201,14 @@ describe('response-envelope.json (6.9)', () => {
       const sealed = sealResponse(binding, c.timestamp, fields, unb64(c.nonce_b64));
       expect(sealed.plaintext).toBe(c.plaintext);
       expect(sealed.payload).toBe(c.payload);
-      const opened = openResponsePayload(binding, c.payload, c.timestamp, c.status, {
+      const opened = openResponsePayload(binding, c.payload, c.timestamp, 200, {
         nonce: unb64(c.request_nonce_b64),
         method: c.request_method,
         path: c.request_path
       });
       expect(opened.ok).toBe(true);
       if (opened.ok) {
+        expect(opened.status).toBe(c.status);
         expect(opened.data).toEqual(JSON.parse(c.data_json));
         expect(hex(opened.minuteKey)).toBe(c.minute_key_hex);
       }
@@ -275,6 +279,11 @@ describe('query.json (7.3)', () => {
       expect(normalizeQuery(c.query).map(([n, val]) => [dec.decode(n), dec.decode(val)])).toEqual(c.normalized);
     });
   }
+  for (const c of v.paths) {
+    it(`path ${c.path}`, () => {
+      expect(normalizePath(c.path)).toBe(c.normalized);
+    });
+  }
   for (const c of v.equal) {
     it(`${c.a} vs ${c.b}`, () => {
       expect(queriesEqual(c.a, c.b)).toBe(c.equal);
@@ -288,7 +297,7 @@ describe('negative.json', () => {
   const byKind = (k: string) => v.cases.filter((c: { kind: string }) => c.kind === k);
 
   it('only contains known kinds', () => {
-    const known = ['open_request', 'open_response', 'verify_handshake', 'binding', 'details_decision', 'open_blocks', 'state_change'];
+    const known = ['open_request', 'open_response', 'verify_handshake', 'binding', 'details_decision', 'open_blocks', 'state_change', 'segment_bounds', 'manifest_check'];
     for (const c of v.cases) expect(known).toContain(c.kind);
     expect(Object.keys(v.kinds).sort()).toEqual([...known].sort());
   });
@@ -327,7 +336,8 @@ describe('negative.json', () => {
           method: c.request.method,
           path: c.request.path
         });
-        expect(r.ok ? { ok: true } : { error: r.error }).toEqual(c.expect);
+        const got = r.ok ? (c.expect.status !== undefined ? { ok: true, status: r.status } : { ok: true }) : { error: r.error };
+        expect(got).toEqual(c.expect);
       });
     }
   });
@@ -336,14 +346,11 @@ describe('negative.json', () => {
     for (const c of byKind('verify_handshake')) {
       it(c.name, () => {
         const pinned = parsePinnedKeys(c.pinned_keys);
-        const r = verifyHandshake({ handshake: c.handshake, pinnedKeys: pinned, audience: c.audience, now: c.now, dev: pinned.length === 0 });
+        expect(typeof c.dev).toBe('boolean');
+        const r = verifyHandshake({ handshake: c.handshake, pinnedKeys: pinned, audience: c.audience, now: c.now, dev: c.dev });
         const got: Record<string, unknown> = { result: r.result };
         if (r.result === 'ok') got['signing_key_id'] = r.signingKeyId;
         expect(got).toEqual(c.expect);
-        if (pinned.length === 0) {
-          // Outside dev mode the same handshake is invalid.
-          expect(verifyHandshake({ handshake: c.handshake, pinnedKeys: [], audience: c.audience, now: c.now }).result).toBe('invalid');
-        }
       });
     }
   });
@@ -368,7 +375,8 @@ describe('negative.json', () => {
     for (const c of byKind('details_decision')) {
       it(c.name, () => {
         const pinned = parsePinnedKeys(c.pinned_keys);
-        const d = decideDetails({ answer: c.response, pinnedKeys: pinned, audience: c.audience, now: c.now, dev: pinned.length === 0 });
+        expect(typeof c.dev).toBe('boolean');
+        const d = decideDetails({ answer: c.response, pinnedKeys: pinned, audience: c.audience, now: c.now, dev: c.dev });
         const got: Record<string, unknown> = { outcome: d.outcome, verified: d.verified };
         if (d.verified) {
           got['signing_key_id'] = d.signingKeyId;
@@ -376,10 +384,6 @@ describe('negative.json', () => {
         }
         if (d.incident) got['incident'] = d.incident;
         expect(got).toEqual(c.expect);
-        if (pinned.length === 0) {
-          const strict = decideDetails({ answer: c.response, pinnedKeys: [], audience: c.audience, now: c.now });
-          expect(strict.outcome).toBe('unavailable');
-        }
       });
     }
   });
@@ -388,6 +392,23 @@ describe('negative.json', () => {
     for (const c of byKind('state_change')) {
       it(c.name, () => {
         expect({ ends_session: isStateChange(c.snapshot, c.current) }).toEqual(c.expect);
+      });
+    }
+  });
+
+  describe('segment_bounds (9.5)', () => {
+    for (const c of byKind('segment_bounds')) {
+      it(c.name, () => {
+        expect(segmentBounds(c.size, c.segment_size, c.block_size, c.segment)).toEqual(c.expect);
+      });
+    }
+  });
+
+  describe('manifest_check (7.2.1, 9.3)', () => {
+    for (const c of byKind('manifest_check')) {
+      it(c.name, () => {
+        const r = checkManifest(c.carrier, c.parts, c.envelope);
+        expect(r.ok ? { ok: true } : { error: r.error }).toEqual(c.expect);
       });
     }
   });
