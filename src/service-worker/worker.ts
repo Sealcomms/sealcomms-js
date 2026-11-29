@@ -269,7 +269,7 @@ export class DownloadWorker {
 }
 
 class StreamRun {
-  readonly stream: ReadableStream<Uint8Array>;
+  stream!: ReadableStream<Uint8Array>;
   private segment: number;
   private skip: number;
   private current: SegmentKey | null = null;
@@ -286,32 +286,6 @@ class StreamRun {
     const segSize = t.info?.segmentSize;
     this.segment = segSize ? Math.floor(start / segSize) : 0;
     this.skip = segSize ? start - this.segment * segSize : 0;
-    this.stream = new ReadableStream<Uint8Array>({
-      start: (controller) => {
-        this.controller = controller;
-      },
-      pull: async (controller) => {
-        try {
-          this.iterator ??= this.produce();
-          const { value, done } = await this.iterator.next();
-          if (done) {
-            controller.close();
-            this.terminal(null);
-          } else controller.enqueue(value);
-        } catch (e) {
-          controller.error(e);
-          this.terminal(e);
-        }
-      },
-      cancel: () => {
-        this.current?.abort.abort();
-        if (!this.done) {
-          this.done = true;
-          this.wipeCurrent();
-          this.worker.finished(this.t, this, { t: 'cancelled' });
-        }
-      }
-    });
   }
 
   restart(): void {
@@ -349,8 +323,35 @@ class StreamRun {
     this.current = null;
   }
 
+  /** Obtains the key of the first segment, then creates the stream (pulling starts on creation). */
   async prepare(): Promise<void> {
     this.current = await this.exchange(this.segment);
+    this.stream = new ReadableStream<Uint8Array>({
+      start: (controller) => {
+        this.controller = controller;
+      },
+      pull: async (controller) => {
+        try {
+          this.iterator ??= this.produce();
+          const { value, done } = await this.iterator.next();
+          if (done) {
+            controller.close();
+            this.terminal(null);
+          } else controller.enqueue(value);
+        } catch (e) {
+          controller.error(e);
+          this.terminal(e);
+        }
+      },
+      cancel: () => {
+        this.current?.abort.abort();
+        if (!this.done) {
+          this.done = true;
+          this.wipeCurrent();
+          this.worker.finished(this.t, this, { t: 'cancelled' });
+        }
+      }
+    });
   }
 
   private async exchange(n: number): Promise<SegmentKey> {
