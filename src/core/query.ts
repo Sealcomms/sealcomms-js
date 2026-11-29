@@ -1,0 +1,60 @@
+// Path and query rules of 6.8 and 7.3.
+
+/** Trailing "/" removed unless the path is "/"; percent-encoding and case untouched. */
+export function normalizePath(path: string): string {
+  let p = path === '' ? '/' : path;
+  while (p.length > 1 && p.endsWith('/')) p = p.slice(0, -1);
+  return p;
+}
+
+const HEXDIGIT = /^[0-9a-fA-F]{2}$/;
+
+function decodeComponent(s: string): Uint8Array {
+  const bytes: number[] = [];
+  const src = new TextEncoder().encode(s.replace(/\+/g, ' '));
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i]!;
+    if (c === 0x25 && i + 2 < src.length) {
+      const pair = String.fromCharCode(src[i + 1]!, src[i + 2]!);
+      if (HEXDIGIT.test(pair)) {
+        bytes.push(parseInt(pair, 16));
+        i += 2;
+        continue;
+      }
+    }
+    bytes.push(c);
+  }
+  return Uint8Array.from(bytes);
+}
+
+function compareBytes(a: Uint8Array, b: Uint8Array): number {
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) if (a[i] !== b[i]) return a[i]! - b[i]!;
+  return a.length - b.length;
+}
+
+export type QueryPair = [Uint8Array, Uint8Array];
+
+/** normalize_query(q) of 7.3: byte-string pairs sorted by name then value, duplicates kept. */
+export function normalizeQuery(q: string): QueryPair[] {
+  const pairs: QueryPair[] = [];
+  for (const part of q.split('&')) {
+    if (part === '') continue;
+    const eq = part.indexOf('=');
+    const name = eq === -1 ? part : part.slice(0, eq);
+    const value = eq === -1 ? '' : part.slice(eq + 1);
+    pairs.push([decodeComponent(name), decodeComponent(value)]);
+  }
+  pairs.sort((x, y) => compareBytes(x[0], y[0]) || compareBytes(x[1], y[1]));
+  return pairs;
+}
+
+export function queriesEqual(a: string, b: string): boolean {
+  const x = normalizeQuery(a);
+  const y = normalizeQuery(b);
+  if (x.length !== y.length) return false;
+  for (let i = 0; i < x.length; i++) {
+    if (compareBytes(x[i]![0], y[i]![0]) !== 0 || compareBytes(x[i]![1], y[i]![1]) !== 0) return false;
+  }
+  return true;
+}
