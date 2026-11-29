@@ -7,12 +7,12 @@ import { harness, useClock } from './helpers/setup.js';
 const snapshot = { state: 'secure' as const, key_id: '7701d26e3d766896' };
 const binding = () => new Uint8Array(32).map((_, i) => i + 1);
 
-function readRawWrapKey(factory: IDBFactory): Promise<unknown> {
+function readRaw(factory: IDBFactory, key: string): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const req = factory.open(WRAP_DB, 1);
     req.onsuccess = () => {
       const tx = req.result.transaction(WRAP_STORE, 'readonly');
-      const get = tx.objectStore(WRAP_STORE).get(WRAP_RECORD);
+      const get = tx.objectStore(WRAP_STORE).get(key);
       get.onsuccess = () => {
         req.result.close();
         resolve(get.result);
@@ -23,117 +23,124 @@ function readRawWrapKey(factory: IDBFactory): Promise<unknown> {
   });
 }
 
+const kidOf = (storage: ReturnType<typeof memoryStorage>): string => JSON.parse(storage.dump()['sealcomms.session']!).binding.kid;
+
 describe('binding storage modes (8.6.1)', () => {
   let idb: IDBFactory;
   beforeEach(() => {
     idb = new IDBFactory();
   });
 
-  it('wrapped: stores {v, iv, ct} and a non-extractable AES-GCM key in IndexedDB', async () => {
+  const store = (storage: ReturnType<typeof memoryStorage>, extra: Partial<ConstructorParameters<typeof BindingStore>[0]> = {}) =>
+    new BindingStore({ mode: 'wrapped', storage, wrapKeyStore: indexedDbWrapKeyStore(idb), tabStorage: memoryStorage(), ...extra });
+
+  it('wrapped: stores {v, kid, iv, ct} and a non-extractable AES-GCM key under a per-login id', async () => {
     const storage = memoryStorage();
-    const store = new BindingStore({ mode: 'wrapped', storage, wrapKeyStore: indexedDbWrapKeyStore(idb) });
-    expect(await store.save(binding(), snapshot)).toBe('wrapped');
+    const tab = memoryStorage();
+    const s = store(storage, { tabStorage: tab });
+    expect(await s.save(binding(), snapshot)).toBe('wrapped');
     const rec = JSON.parse(storage.dump()['sealcomms.session']!);
     expect(Object.keys(rec)).toEqual(['v', 'snapshot', 'binding']);
-    expect(Object.keys(rec.binding)).toEqual(['v', 'iv', 'ct']);
-    expect(rec.binding.v).toBe('sealcomms-v1');
+    expect(Object.keys(rec.binding)).toEqual(['v', 'kid', 'iv', 'ct']);
+    expect(rec.binding.kid).toMatch(/^[0-9a-f]{32}$/);
     expect(fromBase64(rec.binding.iv)!.length).toBe(12);
     expect(fromBase64(rec.binding.ct)!.length).toBe(48);
     expect(storage.dump()['sealcomms.session']).not.toContain(toBase64(binding()));
-    const key = (await readRawWrapKey(idb)) as CryptoKey;
-    expect(key.type).toBe('secret');
-    expect(key.extractable).toBe(false);
-    expect(key.algorithm).toMatchObject({ name: 'AES-GCM', length: 256 });
-    await expect(crypto.subtle.exportKey('raw', key)).rejects.toThrow();
-
-    const loaded = await new BindingStore({ mode: 'wrapped', storage, wrapKeyStore: indexedDbWrapKeyStore(idb) }).load();
+    expect(JSON.parse(tab.dump()['sealcomms.session.wrap-ids']!)).toEqual([rec.binding.kid]);
+    const raw = (await readRaw(idb, `${WRAP_RECORD}:${rec.binding.kid}`)) as { key: CryptoKey; created: number };
+    expect(raw.key.type).toBe('secret');
+    expect(raw.key.extractable).toBe(false);
+    expect(raw.key.algorithm).toMatchObject({ name: 'AES-GCM', length: 256 });
+    await expect(crypto.subtle.exportKey('raw', raw.key)).rejects.toThrow();
+    const loaded = await store(storage).load();
     expect(loaded).toMatchObject({ status: 'ok', session: { snapshot, mode: 'wrapped' } });
     if (loaded.status === 'ok') expect(loaded.session.binding).toEqual(binding());
   });
 
-  it('wrapped: reuses the wrapping key across sessions', async () => {
+  it('wrapped: every login gets a new key id and the previous one of this tab is deleted', async () => {
     const storage = memoryStorage();
-    const store = new BindingStore({ mode: 'wrapped', storage, wrapKeyStore: indexedDbWrapKeyStore(idb) });
-    await store.save(binding(), snapshot);
-    const first = storage.dump()['sealcomms.session']!;
-    await store.save(new Uint8Array(32).fill(5), snapshot);
-    storage.setItem('sealcomms.session', first);
-    const loaded = await store.load();
-    expect(loaded.status === 'ok' && loaded.session.binding).toEqual(binding());
+    const keys = indexedDbWrapKeyStore(idb);
+    const s = store(storage, { wrapKeyStore: keys });
+    await s.save(binding(), snapshot);
+    const first = kidOf(storage);
+    await s.save(new Uint8Array(32).fill(5), snapshot);
+    const second = kidOf(storage);
+    expect(second).not.toBe(first);
+    expect(await keys.get(first)).toBeNull();
+    expect((await keys.list()).map((k) => k.id)).toEqual([second]);
   });
 
   it('wrapped: a missing wrapping key makes the record unusable (never treated as a key)', async () => {
     const storage = memoryStorage();
     const keys = indexedDbWrapKeyStore(idb);
-    const store = new BindingStore({ mode: 'auto', storage, wrapKeyStore: keys });
-    await store.save(binding(), snapshot);
-    await keys.delete();
-    expect(await store.load()).toEqual({ status: 'invalid', reason: 'wrapping key missing' });
+    const s = store(storage, { mode: 'auto', wrapKeyStore: keys });
+    await s.save(binding(), snapshot);
+    await keys.delete(kidOf(storage));
+    expect(await s.load()).toEqual({ status: 'invalid', reason: 'wrapping key missing' });
   });
 
-  it('wrapped: a tampered ciphertext or a key from another profile fails to unwrap', async () => {
+  it('wrapped: a tampered ciphertext, an unknown kid or another profile fails to unwrap', async () => {
     const storage = memoryStorage();
-    const store = new BindingStore({ mode: 'wrapped', storage, wrapKeyStore: indexedDbWrapKeyStore(idb) });
-    await store.save(binding(), snapshot);
+    const s = store(storage);
+    await s.save(binding(), snapshot);
     const rec = JSON.parse(storage.dump()['sealcomms.session']!);
     const ct = fromBase64(rec.binding.ct)!;
     ct[0]! ^= 1;
-    rec.binding.ct = toBase64(ct);
-    storage.setItem('sealcomms.session', JSON.stringify(rec));
-    expect(await store.load()).toEqual({ status: 'invalid', reason: 'unwrap failed' });
-
+    storage.setItem('sealcomms.session', JSON.stringify({ ...rec, binding: { ...rec.binding, ct: toBase64(ct) } }));
+    expect(await s.load()).toEqual({ status: 'invalid', reason: 'unwrap failed' });
+    storage.setItem('sealcomms.session', JSON.stringify({ ...rec, binding: { ...rec.binding, kid: 'f'.repeat(32) } }));
+    expect(await s.load()).toEqual({ status: 'invalid', reason: 'wrapping key missing' });
+    const { kid: _k, ...noKid } = rec.binding;
+    storage.setItem('sealcomms.session', JSON.stringify({ ...rec, binding: noKid }));
+    expect(await s.load()).toEqual({ status: 'invalid', reason: 'bad wrapped record' });
+    await s.save(binding(), snapshot);
     const other = new BindingStore({ mode: 'wrapped', storage, wrapKeyStore: indexedDbWrapKeyStore(new IDBFactory()) });
-    await store.save(binding(), snapshot);
     expect((await other.load()).status).toBe('invalid');
   });
 
   it('wrapped: fails when wrapping is impossible instead of storing in plain', async () => {
     const storage = memoryStorage();
     await expect(new BindingStore({ mode: 'wrapped', storage, wrapKeyStore: null }).save(binding(), snapshot)).rejects.toThrow();
-    await expect(new BindingStore({ mode: 'wrapped', storage, wrapKeyStore: indexedDbWrapKeyStore(idb), secureContext: false }).save(binding(), snapshot)).rejects.toThrow();
+    await expect(store(storage, { secureContext: false }).save(binding(), snapshot)).rejects.toThrow();
     expect(storage.dump()).toEqual({});
   });
 
   it('wrapped: refuses a plain record', async () => {
     const storage = memoryStorage();
     await new BindingStore({ mode: 'plain', storage }).save(binding(), snapshot);
-    expect(await new BindingStore({ mode: 'wrapped', storage, wrapKeyStore: indexedDbWrapKeyStore(idb) }).load()).toEqual({ status: 'invalid', reason: 'plain record in wrapped mode' });
+    expect(await store(storage).load()).toEqual({ status: 'invalid', reason: 'plain record in wrapped mode' });
   });
 
   it('auto: wraps when IndexedDB, subtle and a secure context are available', async () => {
-    const storage = memoryStorage();
-    expect(await new BindingStore({ mode: 'auto', storage, wrapKeyStore: indexedDbWrapKeyStore(idb) }).save(binding(), snapshot)).toBe('wrapped');
+    expect(await store(memoryStorage(), { mode: 'auto' }).save(binding(), snapshot)).toBe('wrapped');
   });
 
   it('auto: falls back to plain without IndexedDB, without subtle or outside a secure context', async () => {
-    for (const opts of [{ wrapKeyStore: null }, { wrapKeyStore: indexedDbWrapKeyStore(idb), subtle: null }, { wrapKeyStore: indexedDbWrapKeyStore(idb), secureContext: false }]) {
+    for (const opts of [{ wrapKeyStore: null }, { subtle: null }, { secureContext: false }]) {
       const storage = memoryStorage();
-      const store = new BindingStore({ mode: 'auto', storage, ...opts });
-      expect(await store.save(binding(), snapshot)).toBe('plain');
+      const s = store(storage, { mode: 'auto', ...opts });
+      expect(await s.save(binding(), snapshot)).toBe('plain');
       expect(JSON.parse(storage.dump()['sealcomms.session']!).binding).toBe(toBase64(binding()));
-      expect(await store.load()).toMatchObject({ status: 'ok', session: { mode: 'plain' } });
+      expect(await s.load()).toMatchObject({ status: 'ok', session: { mode: 'plain' } });
     }
   });
 
-  it('auto: falls back to plain when the wrapping key store fails', async () => {
+  it('auto: falls back to plain when the wrapping key store fails or cannot keep CryptoKey objects', async () => {
     const broken: WrapKeyStore = {
       get: () => Promise.reject(new Error('blocked')),
-      put: () => Promise.reject(new Error('blocked')),
-      delete: () => Promise.resolve()
+      add: () => Promise.reject(new Error('blocked')),
+      delete: () => Promise.resolve(),
+      list: () => Promise.resolve([])
     };
-    const storage = memoryStorage();
-    expect(await new BindingStore({ mode: 'auto', storage, wrapKeyStore: broken }).save(binding(), snapshot)).toBe('plain');
-  });
-
-  it('auto: detects a store that cannot keep CryptoKey objects', async () => {
-    const forgetful: WrapKeyStore = { get: async () => null, put: async () => undefined, delete: async () => undefined };
-    const storage = memoryStorage();
-    expect(await new BindingStore({ mode: 'auto', storage, wrapKeyStore: forgetful }).save(binding(), snapshot)).toBe('plain');
+    const forgetful: WrapKeyStore = { get: async () => null, add: async () => undefined, delete: async () => undefined, list: async () => [] };
+    for (const wrapKeyStore of [broken, forgetful]) {
+      expect(await new BindingStore({ mode: 'auto', storage: memoryStorage(), wrapKeyStore }).save(binding(), snapshot)).toBe('plain');
+    }
   });
 
   it('plain: stores base64 beside the token and refuses wrapped records', async () => {
     const storage = memoryStorage();
-    await new BindingStore({ mode: 'wrapped', storage, wrapKeyStore: indexedDbWrapKeyStore(idb) }).save(binding(), snapshot);
+    await store(storage).save(binding(), snapshot);
     expect(await new BindingStore({ mode: 'plain', storage }).load()).toEqual({ status: 'invalid', reason: 'wrapped record in plain mode' });
   });
 
@@ -148,71 +155,78 @@ describe('binding storage modes (8.6.1)', () => {
       '{"v":"sealcomms-v1","snapshot":{"state":"secure","key_id":"a"},"binding":"AAAA"}'
     ];
     for (const raw of cases) {
-      const store = new BindingStore({ mode: 'auto', storage: memoryStorage({ 'sealcomms.session': raw }), wrapKeyStore: null });
-      expect((await store.load()).status).toBe('invalid');
+      const s = new BindingStore({ mode: 'auto', storage: memoryStorage({ 'sealcomms.session': raw }), wrapKeyStore: null });
+      expect((await s.load()).status).toBe('invalid');
     }
     expect(await new BindingStore({ storage: memoryStorage(), wrapKeyStore: null }).load()).toEqual({ status: 'none' });
   });
 
-  it('clear removes the record and, when asked, the wrapping key', async () => {
+  it("clear removes the record and, when asked, this tab's key", async () => {
     const storage = memoryStorage();
     const keys = indexedDbWrapKeyStore(idb);
-    const store = new BindingStore({ mode: 'wrapped', storage, wrapKeyStore: keys });
-    await store.save(binding(), snapshot);
-    await store.clear();
+    const s = store(storage, { wrapKeyStore: keys });
+    await s.save(binding(), snapshot);
+    const kid = kidOf(storage);
+    await s.clear();
     expect(storage.dump()).toEqual({});
-    expect(await keys.get()).not.toBeNull();
-    await store.clear({ deleteWrapKey: true });
-    expect(await keys.get()).toBeNull();
+    expect(await keys.get(kid)).not.toBeNull();
+    await s.save(binding(), snapshot);
+    await s.clear({ deleteWrapKey: true });
+    expect(await keys.list()).toEqual([]);
   });
 
-  it('two tabs creating the wrapping key concurrently end up with one key (atomic get-else-add)', async () => {
+  it("one tab's logout deletes only its own key id", async () => {
+    const keys = indexedDbWrapKeyStore(idb);
     const storageA = memoryStorage();
     const storageB = memoryStorage();
-    const a = new BindingStore({ mode: 'wrapped', storage: storageA, wrapKeyStore: indexedDbWrapKeyStore(idb), lock: (_n, fn) => fn() });
-    const b = new BindingStore({ mode: 'wrapped', storage: storageB, wrapKeyStore: indexedDbWrapKeyStore(idb), lock: (_n, fn) => fn() });
-    await Promise.all([a.save(binding(), snapshot), b.save(new Uint8Array(32).fill(9), snapshot)]);
-    const la = await a.load();
-    const lb = await b.load();
-    expect(la.status === 'ok' && la.session.binding).toEqual(binding());
+    const tabA = store(storageA, { wrapKeyStore: keys });
+    const tabB = store(storageB, { wrapKeyStore: keys });
+    await Promise.all([tabA.save(binding(), snapshot), tabB.save(new Uint8Array(32).fill(9), snapshot)]);
+    const kidA = kidOf(storageA);
+    const kidB = kidOf(storageB);
+    expect(kidA).not.toBe(kidB);
+    await tabA.clear({ deleteWrapKey: true });
+    expect(await keys.get(kidA)).toBeNull();
+    expect(await keys.get(kidB)).not.toBeNull();
+    const lb = await tabB.load();
     expect(lb.status === 'ok' && lb.session.binding).toEqual(new Uint8Array(32).fill(9));
   });
 
-  it('getOrAdd keeps the first key', async () => {
+  it('a tab ending a session does not touch a record that another tab replaced, nor its key', async () => {
+    const storage = memoryStorage();
     const keys = indexedDbWrapKeyStore(idb);
-    const gen = () => crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']) as Promise<CryptoKey>;
-    const k1 = await gen();
-    const k2 = await gen();
-    const [r1, r2] = await Promise.all([keys.getOrAdd!(k1), keys.getOrAdd!(k2)]);
-    const iv = new Uint8Array(12);
-    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, r1, new Uint8Array([1, 2, 3]));
-    await expect(crypto.subtle.decrypt({ name: 'AES-GCM', iv }, r2, ct)).resolves.toBeDefined();
+    const tabA = store(storage, { wrapKeyStore: keys });
+    const tabB = store(storage, { wrapKeyStore: keys });
+    await tabA.save(binding(), snapshot);
+    const kidA = kidOf(storage);
+    await tabB.save(new Uint8Array(32).fill(4), snapshot); // a new login in tab B
+    await tabA.clear({ deleteWrapKey: true });
+    expect(await keys.get(kidA)).toBeNull();
+    const loaded = await tabB.load();
+    expect(loaded.status === 'ok' && loaded.session.binding).toEqual(new Uint8Array(32).fill(4));
   });
 
-  it('creates and deletes the wrapping key under the cross-tab lock', async () => {
+  it('sweeps orphaned key ids older than the maximum age under the lock', async () => {
+    const keys = indexedDbWrapKeyStore(idb);
     const names: string[] = [];
     const lock = <T>(name: string, fn: () => Promise<T>) => {
       names.push(name);
       return fn();
     };
+    // An orphan left by a tab that was closed without logging out.
+    const gone = store(memoryStorage(), { wrapKeyStore: keys });
+    await gone.save(binding(), snapshot);
+    const orphan = (await keys.list())[0]!.id;
+    let now = Date.now();
     const storage = memoryStorage();
-    const store = new BindingStore({ mode: 'wrapped', storage, wrapKeyStore: indexedDbWrapKeyStore(idb), lock });
-    await store.save(binding(), snapshot);
-    await store.clear({ deleteWrapKey: true });
-    expect(names).toEqual(['sealcomms-binding-wrap', 'sealcomms-binding-wrap']);
-  });
-
-  it('does not delete a record or key that another tab has meanwhile replaced', async () => {
-    const storage = memoryStorage();
-    const keys = indexedDbWrapKeyStore(idb);
-    const tabA = new BindingStore({ mode: 'wrapped', storage, wrapKeyStore: keys });
-    const tabB = new BindingStore({ mode: 'wrapped', storage, wrapKeyStore: keys });
-    await tabA.save(binding(), snapshot);
-    await tabB.save(new Uint8Array(32).fill(4), snapshot); // a new login in tab B
-    await tabA.clear({ deleteWrapKey: true }); // tab A ends its (old) session
-    expect(await keys.get()).not.toBeNull();
-    const loaded = await tabB.load();
-    expect(loaded.status === 'ok' && loaded.session.binding).toEqual(new Uint8Array(32).fill(4));
+    const s = store(storage, { wrapKeyStore: keys, lock, now: () => now, wrapKeyMaxAgeMs: 1000 });
+    await s.save(binding(), snapshot);
+    expect(await keys.get(orphan)).not.toBeNull();
+    now += 5000;
+    await s.save(binding(), snapshot);
+    expect(await keys.get(orphan)).toBeNull();
+    expect((await keys.list()).map((k) => k.id)).toEqual([kidOf(storage)]);
+    expect(new Set(names)).toEqual(new Set(['sealcomms-binding-wrap']));
   });
 
   it('rejects an invalid mode', () => {
@@ -224,24 +238,24 @@ describe('client with wrapped storage', () => {
   beforeEach(() => useClock());
   afterEach(() => vi.useRealTimers());
 
-  it('logs in, restores the session after a reload, and deletes the wrapping key when the session ends', async () => {
+  it('logs in, restores the session after a reload in the same tab, and deletes its key when the session ends', async () => {
     const idb = new IDBFactory();
     const keys = indexedDbWrapKeyStore(idb);
-    const h = harness({ bindingStorage: 'wrapped', wrapKeyStore: keys });
+    const tab = memoryStorage();
+    const h = harness({ bindingStorage: 'wrapped', wrapKeyStore: keys, tabStorage: tab });
     await h.client.start();
     await h.login();
-    const rec = JSON.parse(h.storage.dump()['sealcomms.session']!);
-    expect(typeof rec.binding).toBe('object');
-    expect(await keys.get()).not.toBeNull();
+    expect(typeof JSON.parse(h.storage.dump()['sealcomms.session']!).binding).toBe('object');
+    expect((await keys.list()).length).toBe(1);
 
-    const reload = harness({ bindingStorage: 'wrapped', wrapKeyStore: indexedDbWrapKeyStore(idb), storage: h.storage }, h.server);
+    const reload = harness({ bindingStorage: 'wrapped', wrapKeyStore: indexedDbWrapKeyStore(idb), storage: h.storage, tabStorage: tab }, h.server);
     reload.token.value = h.token.value;
     await reload.client.start();
     expect(reload.client.hasSession).toBe(true);
     expect((await reload.client.fetch('/v1/notes', { headers: reload.auth() })).status).toBe(404);
 
     await reload.client.logout();
-    expect(await keys.get()).toBeNull();
+    expect(await keys.list()).toEqual([]);
     expect(h.storage.dump()).toEqual({});
   });
 
@@ -251,7 +265,7 @@ describe('client with wrapped storage', () => {
     const h = harness({ bindingStorage: 'auto', wrapKeyStore: keys });
     await h.client.start();
     await h.login();
-    await keys.delete();
+    await keys.delete(kidOf(h.storage));
     const reload = harness({ bindingStorage: 'auto', wrapKeyStore: keys, storage: h.storage }, h.server);
     await reload.client.start();
     expect(reload.ended).toEqual(['session_ended']);
