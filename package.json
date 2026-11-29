@@ -1,0 +1,75 @@
+{
+  "name": "@santosalan/sealcomms",
+  "version": "1.0.0",
+  "description": "Sealcomms (sealcomms-v1) for JavaScript: browser client, download service worker and BFF helpers for end-to-end encrypted transport.",
+  "license": "MIT",
+  "author": "Alan Santos",
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20.19"
+  },
+  "keywords": [
+    "sealcomms",
+    "encryption",
+    "end-to-end",
+    "tweetnacl",
+    "libsodium",
+    "bff"
+  ],
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+      "require": { "types": "./dist/index.d.cts", "default": "./dist/index.cjs" }
+    },
+    "./client": {
+      "import": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+      "require": { "types": "./dist/index.d.cts", "default": "./dist/index.cjs" }
+    },
+    "./core": {
+      "import": { "types": "./dist/core.d.ts", "default": "./dist/core.js" },
+      "require": { "types": "./dist/core.d.cts", "default": "./dist/core.cjs" }
+    },
+    "./bff": {
+      "import": { "types": "./dist/bff.d.ts", "default": "./dist/bff.js" },
+      "require": { "types": "./dist/bff.d.cts", "default": "./dist/bff.cjs" }
+    },
+    "./service-worker": {
+      "import": { "types": "./dist/service-worker.d.ts", "default": "./dist/service-worker.js" },
+      "require": { "types": "./dist/service-worker.d.cts", "default": "./dist/service-worker.cjs" }
+    },
+    "./sw": {
+      "import": { "types": "./dist/service-worker.d.ts", "default": "./dist/service-worker.js" },
+      "require": { "types": "./dist/service-worker.d.cts", "default": "./dist/service-worker.cjs" }
+    },
+    "./sealcomms-download-sw.js": "./dist/sealcomms-download-sw.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "size": "node scripts/size.mjs"
+  },
+  "dependencies": {
+    "@noble/hashes": "^2.0.1",
+    "tweetnacl": "^1.0.3"
+  },
+  "devDependencies": {
+    "@santosalan/sealcomms-spec": "file:../sealcomms-spec",
+    "@types/node": "^22.20.7",
+    "fake-indexeddb": "^6.2.8",
+    "tsup": "^8.5.1",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.7"
+  }
+}
