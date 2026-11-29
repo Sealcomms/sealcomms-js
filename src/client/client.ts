@@ -423,7 +423,7 @@ export class SealcommsClient {
     this.last = d;
     if (d.incident) void this.reportIncident(d.incident, this.pagePath());
     if (d.devAccepted) this.warn(`sealcomms: dev mode accepted an unverified "${d.state}" answer`);
-    if (d.verified && d.state === 'secure' && d.signedAt !== null && d.signedAt >= this.lastSignedAt) {
+    if (d.verified && d.state === 'secure' && d.signedAt !== null && Math.abs(now - d.signedAt) <= CACHE_SECONDS && d.signedAt >= this.lastSignedAt) {
       this.lastSignedAt = d.signedAt;
       this.offset = d.signedAt - now;
     } else if (d.devAccepted && d.serverTime !== null) {
@@ -764,6 +764,11 @@ export class SealcommsClient {
         await res.body?.cancel().catch(() => undefined);
         throw this.clientFailure(opened.error, ex);
       }
+      if (opened.status !== 200) {
+        wipe(opened.minuteKey);
+        await res.body?.cancel().catch(() => undefined);
+        throw this.clientFailure('response_invalid', ex);
+      }
       return { kind: 'segment', response: res, descriptor: opened.envelope['file'], minuteKey: opened.minuteKey };
     }
     const text = await res.text();
@@ -777,21 +782,27 @@ export class SealcommsClient {
       const opened = openResponsePayload(binding, body['response'], now, res.status, ctx);
       if (!opened.ok) throw this.clientFailure(opened.error, ex);
       wipe(opened.minuteKey);
-      return { kind: 'sealed', response: sealedToResponse(res, opened.data), data: opened.data };
+      const response = sealedToResponse(res, opened.status, opened.data);
+      if (!response) throw this.clientFailure('response_invalid', ex);
+      return { kind: 'sealed', response, data: opened.data };
     }
     if (this.options.allowNestedSealed && isPlainObject(body)) {
       const out: Record<string, unknown> = { ...body };
-      let found = false;
+      let found: number | null = null;
       for (const [k, v] of Object.entries(body)) {
         if (isPlainObject(v) && typeof v['response'] === 'string') {
           const opened = openResponsePayload(binding, v['response'], now, res.status, ctx);
           if (!opened.ok) throw this.clientFailure(opened.error, ex);
           wipe(opened.minuteKey);
           out[k] = opened.data;
-          found = true;
+          found ??= opened.status;
         }
       }
-      if (found) return { kind: 'sealed', response: sealedToResponse(res, out), data: out };
+      if (found !== null) {
+        const response = sealedToResponse(res, found, out);
+        if (!response) throw this.clientFailure('response_invalid', ex);
+        return { kind: 'sealed', response, data: out };
+      }
     }
     const mech = parseMechanismError(body);
     if (mech) return { kind: 'mechanism', code: mech.code, serverTime: mech.serverTime, status: res.status };
@@ -954,7 +965,7 @@ export class SealcommsClient {
       this.clientFailure(opened.error, ex);
       return { ok: false, code: opened.error };
     }
-    const d = this.checkDescriptor(opened.envelope['file'], n, first);
+    const d = opened.status === 200 ? this.checkDescriptor(opened.envelope['file'], n, first) : null;
     if (!d) {
       wipe(opened.minuteKey);
       this.clientFailure('file_invalid', ex);
@@ -1033,12 +1044,18 @@ function stripCustom(init: SealcommsRequestInit): RequestInit {
   return rest as RequestInit;
 }
 
-function sealedToResponse(res: Response, data: unknown): Response {
+/**
+ * Builds the response the application sees: the authoritative envelope status (the wire status is
+ * always 200) and `data` as JSON; an empty body for 204/205/304. Returns null for statuses a fetch
+ * Response cannot carry (1xx).
+ */
+function sealedToResponse(res: Response, status: number, data: unknown): Response | null {
+  if (status < 200 || status > 599) return null;
   const headers = new Headers(res.headers);
   for (const h of ['content-type', 'content-length', 'content-encoding', 'transfer-encoding', 'x-sealcomms-envelope']) headers.delete(h);
-  const nullBody = NULL_BODY_STATUS.has(res.status);
+  const nullBody = NULL_BODY_STATUS.has(status);
   if (!nullBody) headers.set('content-type', 'application/json');
-  return new Response(nullBody ? null : JSON.stringify(data ?? null), { status: res.status, statusText: res.statusText, headers });
+  return new Response(nullBody ? null : JSON.stringify(data ?? null), { status, headers });
 }
 
 export function messageFor(code: string): MessageKey {

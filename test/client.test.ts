@@ -132,6 +132,37 @@ describe('details decision and state machine (8.1-8.3)', () => {
     expect(h.client.clockOffset).toBe(120);
   });
 
+  it('moves the clock only from statements within 300 s of the local clock', async () => {
+    const server = new FakeServer(() => Date.now());
+    server.intercept = (req) =>
+      req.url.endsWith('/sealcomms/details')
+        ? new Response(JSON.stringify(server.details(AUDIENCE, server.now() - 1000)), { status: 200, headers: { 'content-type': 'application/json' } })
+        : undefined;
+    const h = harness({}, server);
+    await h.client.start();
+    expect(h.client.state).toBe('SECURE');
+    expect(h.client.clockOffset).toBe(0);
+    server.intercept = null;
+    server.skew = 250;
+    await h.client.refreshDetails();
+    expect(h.client.clockOffset).toBe(250);
+    server.skew = 400;
+    await h.client.refreshDetails();
+    expect(h.client.clockOffset).toBe(250);
+  });
+
+  it('reaches SECURE in dev mode against a server without a signing key', async () => {
+    const server = new FakeServer(() => Date.now());
+    server.signingSecret = null;
+    const h = harness({ pinnedSigningKeys: undefined, dev: true }, server);
+    await h.client.start();
+    expect(h.client.state).toBe('SECURE');
+    expect(h.client.decision?.verified).toBe(false);
+    const pinned = harness({}, server);
+    await pinned.client.start();
+    expect(pinned.client.state).toBe('UNAVAILABLE');
+  });
+
   it('uses the local clock for statement freshness', async () => {
     const server = new FakeServer(() => Date.now());
     server.state = 'plain';
@@ -411,7 +442,24 @@ describe('sealed requests and responses (8.5, 8.7)', () => {
     expect(await res.json()).toBeNull();
   });
 
-  it('fails closed on an HTTP 204 without a sealed body (see SPEC-FEEDBACK)', async () => {
+  it('exposes the envelope status: 403 under HTTP 200', async () => {
+    const h = await loggedIn();
+    h.server.route('GET', '/api/v1/notes', () => ({ status: 403, json: { denied: true } }));
+    const res = await h.client.fetch('/v1/notes', { headers: h.auth() });
+    expect(res.status).toBe(403);
+    expect(await res.json()).toEqual({ denied: true });
+    expect(h.server.log.length).toBeGreaterThan(0);
+  });
+
+  it.each([204, 205, 304])('gives envelope status %i with an empty body', async (status) => {
+    const h = await loggedIn();
+    h.server.route('POST', '/api/v1/empty', () => ({ status }));
+    const res = await h.client.fetch('/v1/empty', { method: 'POST', headers: h.auth() });
+    expect(res.status).toBe(status);
+    expect(res.body).toBeNull();
+  });
+
+  it('fails closed on an HTTP 204 on the wire', async () => {
     const h = await loggedIn();
     h.server.intercept = (req) => (req.url.endsWith('/v1/empty') ? new Response(null, { status: 204 }) : undefined);
     await expect(h.client.fetch('/v1/empty', { method: 'POST', headers: h.auth() })).rejects.toMatchObject({ code: 'response_invalid' });
@@ -530,7 +578,7 @@ describe('sealed requests and responses (8.5, 8.7)', () => {
     await expect(h.client.fetch('/v1/notes', { headers: h.auth() })).rejects.toMatchObject({ code: 'response_invalid' });
   });
 
-  it('detects a status changed by an intermediary', async () => {
+  it('requires HTTP 200 for a sealed body (the envelope status is authoritative)', async () => {
     const h = await loggedIn();
     h.server.route('GET', '/api/v1/notes', () => ({ status: 403, json: { denied: true } }));
     const orig = h.server.fetch;
@@ -538,7 +586,7 @@ describe('sealed requests and responses (8.5, 8.7)', () => {
       const res = await orig(input, init);
       const url = input instanceof Request ? input.url : String(input);
       if (!url.endsWith('/v1/notes')) return res;
-      return new Response(await res.text(), { status: 200 });
+      return new Response(await res.text(), { status: 403 });
     };
     await expect(h.client.fetch('/v1/notes', { headers: h.auth() })).rejects.toMatchObject({ code: 'response_invalid' });
   });

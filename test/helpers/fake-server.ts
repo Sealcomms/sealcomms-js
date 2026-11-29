@@ -145,8 +145,8 @@ export class FakeServer {
     if (this.state === 'secure') {
       d['key_id'] = kid;
       d['public_key'] = pub;
-      d['signing_key_id'] = signer ? keyId(signer.subarray(32)) : null;
-      d['signing_keys'] = [SIGNING_CURRENT.public_key_b64, SIGNING_NEXT.public_key_b64];
+      d['signing_key_id'] = signer ? keyId(signer.subarray(32)) : '';
+      d['signing_keys'] = signer ? [SIGNING_CURRENT.public_key_b64, SIGNING_NEXT.public_key_b64] : [];
       d['params'] = { block_size: BLOCK_SIZE, segment_size: this.segmentSize, parallel_segments: this.parallel, window_minutes: 1, nonce_bytes: 24, replay_ttl: 180 };
     }
     if (signer && !this.omitStatement) {
@@ -348,7 +348,8 @@ export class FakeServer {
       if (token) this.sessions.set(token, binding);
     }
     const sealed = sealResponse(binding, sealNow, { rid, method: String(env['method']), path: String(env['path']), status, data: result.json ?? null });
-    return this.json(status, { response: sealed.payload }, result.headers ?? {});
+    // Sealed JSON always travels as HTTP 200; the host status is inside the envelope (5.5).
+    return this.json(200, { response: sealed.payload }, result.headers ?? {});
   }
 }
 

@@ -325,11 +325,12 @@ export interface ResponseRequestContext {
 }
 
 export type OpenResponseResult =
-  | { ok: true; envelope: Record<string, unknown>; data: unknown; minute: string; minuteKey: Uint8Array }
+  | { ok: true; envelope: Record<string, unknown>; status: number; data: unknown; minute: string; minuteKey: Uint8Array }
   | { ok: false; error: 'response_invalid' | 'response_window' | 'rid_mismatch' };
 
 /**
- * Client check of a sealed response (7.5). `now` is the corrected client clock.
+ * Client check of a sealed response (7.5). `now` is the corrected client clock; `httpStatus` is the wire
+ * status, which MUST be 200. The authoritative host status is the envelope `status` (returned as `status`).
  * The minute key of the accepted envelope is returned for download descriptors; wipe it after use.
  */
 export function openResponsePayload(
@@ -359,7 +360,11 @@ export function openResponsePayload(
     else if (
       env['method'] !== request.method.toUpperCase() ||
       env['path'] !== normalizePath(request.path) ||
-      env['status'] !== httpStatus
+      httpStatus !== 200 ||
+      typeof env['status'] !== 'number' ||
+      !Number.isInteger(env['status']) ||
+      env['status'] < 100 ||
+      env['status'] > 599
     ) {
       error = 'response_invalid';
     }
@@ -367,7 +372,7 @@ export function openResponsePayload(
       wipe(k);
       return { ok: false, error: error ?? 'response_invalid' };
     }
-    return { ok: true, envelope: env, data: env['data'] ?? null, minute: m, minuteKey: k };
+    return { ok: true, envelope: env, status: env['status'] as number, data: env['data'] ?? null, minute: m, minuteKey: k };
   }
   return { ok: false, error: 'response_invalid' };
 }
