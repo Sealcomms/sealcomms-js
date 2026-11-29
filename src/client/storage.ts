@@ -16,7 +16,23 @@ export interface WrapKeyStore {
   get(): Promise<CryptoKey | null>;
   put(key: CryptoKey): Promise<void>;
   delete(): Promise<void>;
+  /**
+   * Atomic "get, else add": stores `candidate` only when no key exists and returns the stored key
+   * (the existing one when another tab won). Stores without it fall back to get/put.
+   */
+  getOrAdd?(candidate: CryptoKey): Promise<CryptoKey>;
 }
+
+/** Runs `fn` under a named cross-tab lock. */
+export type LockFn = <T>(name: string, fn: () => Promise<T>) => Promise<T>;
+
+/** Web Locks API when available (coordinates tabs of one origin); otherwise runs `fn` directly. */
+export const defaultLock: LockFn = (name, fn) => {
+  const locks = (globalThis as { navigator?: { locks?: { request: (n: string, f: () => Promise<unknown>) => Promise<unknown> } } }).navigator?.locks;
+  return locks ? (locks.request(name, fn) as Promise<Awaited<ReturnType<typeof fn>>>) : fn();
+};
+
+export const WRAP_LOCK = 'sealcomms-binding-wrap';
 
 export function memoryStorage(initial: Record<string, string> = {}): KeyValueStorage & { dump(): Record<string, string> } {
   const map = new Map(Object.entries(initial));
@@ -76,6 +92,42 @@ export function indexedDbWrapKeyStore(factory: IDBFactory | undefined = globalTh
     },
     async delete() {
       await run('readwrite', (s) => s.delete(WRAP_RECORD));
+    },
+    async getOrAdd(candidate) {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const db = await open();
+        try {
+          const result = await new Promise<CryptoKey | 'retry'>((resolve, reject) => {
+            const tx = db.transaction(WRAP_STORE, 'readwrite');
+            const store = tx.objectStore(WRAP_STORE);
+            let chosen: CryptoKey | null = null;
+            const get = store.get(WRAP_RECORD);
+            get.onsuccess = () => {
+              const v = get.result as CryptoKey | undefined;
+              if (v && typeof v === 'object' && v.type === 'secret') chosen = v;
+              else {
+                const add = store.add(candidate, WRAP_RECORD);
+                add.onsuccess = () => (chosen = candidate);
+                add.onerror = (ev) => {
+                  if (add.error?.name === 'ConstraintError') {
+                    ev.preventDefault();
+                    chosen = null;
+                  }
+                };
+              }
+            };
+            tx.oncomplete = () => resolve(chosen ?? 'retry');
+            tx.onabort = () => (tx.error?.name === 'ConstraintError' ? resolve('retry') : reject(tx.error));
+            tx.onerror = () => undefined;
+          });
+          if (result !== 'retry') return result;
+        } finally {
+          db.close();
+        }
+      }
+      const winner = await this.get();
+      if (!winner) throw new Error('wrapping key could not be stored');
+      return winner;
     }
   };
 }
@@ -98,6 +150,8 @@ export interface BindingStoreOptions {
   /** Defaults to globalThis.isSecureContext (true when undefined, e.g. Node). */
   secureContext?: boolean;
   random?: (n: number) => Uint8Array;
+  /** Cross-tab lock; defaults to the Web Locks API when available. */
+  lock?: LockFn;
 }
 
 export class BindingStore {
@@ -108,6 +162,9 @@ export class BindingStore {
   private readonly subtle: SubtleCrypto | null;
   private readonly secureContext: boolean;
   private readonly random: (n: number) => Uint8Array;
+  private readonly lock: LockFn;
+  /** The record this instance last loaded or saved (undefined: none seen yet). */
+  private lastRecord: string | null | undefined = undefined;
 
   constructor(o: BindingStoreOptions) {
     this.mode = o.mode ?? 'auto';
@@ -120,6 +177,7 @@ export class BindingStore {
     const ctx = (globalThis as { isSecureContext?: boolean }).isSecureContext;
     this.secureContext = o.secureContext ?? (ctx === undefined ? true : ctx);
     this.random = o.random ?? ((n) => globalThis.crypto.getRandomValues(new Uint8Array(n)));
+    this.lock = o.lock ?? defaultLock;
   }
 
   private wrappingPossible(): boolean {
@@ -130,10 +188,16 @@ export class BindingStore {
     if (!this.wrappingPossible()) return null;
     const existing = await this.wrapKeys!.get();
     if (existing || !create) return existing;
-    const key = (await this.subtle!.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'])) as CryptoKey;
-    await this.wrapKeys!.put(key);
-    // Read back so a store that cannot persist CryptoKey objects is detected now, not on the next page load.
-    return (await this.wrapKeys!.get()) ?? null;
+    // Creation is serialized across tabs and atomic in the store, so two tabs never use different keys.
+    return this.lock(WRAP_LOCK, async () => {
+      const again = await this.wrapKeys!.get();
+      if (again) return again;
+      const key = (await this.subtle!.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'])) as CryptoKey;
+      if (this.wrapKeys!.getOrAdd) await this.wrapKeys!.getOrAdd(key);
+      else await this.wrapKeys!.put(key);
+      // Read back so a store that cannot persist CryptoKey objects is detected now, not on the next page load.
+      return (await this.wrapKeys!.get()) ?? null;
+    });
   }
 
   /** Stores binding and snapshot; returns the mode actually used. Throws when `wrapped` is required but impossible. */
@@ -161,7 +225,9 @@ export class BindingStore {
       }
     }
     const record = { v: VERSION, snapshot: { state: snapshot.state, key_id: snapshot.key_id }, binding: stored };
-    await this.storage.setItem(this.storageKey, JSON.stringify(record));
+    const text = JSON.stringify(record);
+    await this.storage.setItem(this.storageKey, text);
+    this.lastRecord = text;
     return used;
   }
 
@@ -172,6 +238,7 @@ export class BindingStore {
     } catch {
       return { status: 'invalid', reason: 'storage read failed' };
     }
+    this.lastRecord = raw ?? null;
     if (raw === null || raw === undefined) return { status: 'none' };
     let rec: unknown;
     try {
@@ -223,18 +290,38 @@ export class BindingStore {
   }
 
   /** Removes the record and, when asked, the wrapping key. Never throws. */
+  /**
+   * Removes the record and, when asked, the wrapping key, under the cross-tab lock. When another tab has
+   * meanwhile stored a different session record, neither that record nor the key it uses is touched.
+   * Never throws.
+   */
   async clear(options: { deleteWrapKey?: boolean } = {}): Promise<void> {
     try {
-      await this.storage.removeItem(this.storageKey);
+      await this.lock(WRAP_LOCK, async () => {
+        let current: string | null = null;
+        try {
+          current = await this.storage.getItem(this.storageKey);
+        } catch {
+          current = null;
+        }
+        if (current !== null && this.lastRecord !== undefined && current !== this.lastRecord) return;
+        try {
+          await this.storage.removeItem(this.storageKey);
+        } catch {
+          /* best effort */
+        }
+        if (options.deleteWrapKey && this.wrapKeys) {
+          try {
+            await this.wrapKeys.delete();
+          } catch {
+            /* best effort */
+          }
+        }
+      });
     } catch {
       /* best effort */
-    }
-    if (options.deleteWrapKey && this.wrapKeys) {
-      try {
-        await this.wrapKeys.delete();
-      } catch {
-        /* best effort */
-      }
+    } finally {
+      this.lastRecord = null;
     }
   }
 }

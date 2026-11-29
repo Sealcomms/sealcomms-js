@@ -166,6 +166,55 @@ describe('binding storage modes (8.6.1)', () => {
     expect(await keys.get()).toBeNull();
   });
 
+  it('two tabs creating the wrapping key concurrently end up with one key (atomic get-else-add)', async () => {
+    const storageA = memoryStorage();
+    const storageB = memoryStorage();
+    const a = new BindingStore({ mode: 'wrapped', storage: storageA, wrapKeyStore: indexedDbWrapKeyStore(idb), lock: (_n, fn) => fn() });
+    const b = new BindingStore({ mode: 'wrapped', storage: storageB, wrapKeyStore: indexedDbWrapKeyStore(idb), lock: (_n, fn) => fn() });
+    await Promise.all([a.save(binding(), snapshot), b.save(new Uint8Array(32).fill(9), snapshot)]);
+    const la = await a.load();
+    const lb = await b.load();
+    expect(la.status === 'ok' && la.session.binding).toEqual(binding());
+    expect(lb.status === 'ok' && lb.session.binding).toEqual(new Uint8Array(32).fill(9));
+  });
+
+  it('getOrAdd keeps the first key', async () => {
+    const keys = indexedDbWrapKeyStore(idb);
+    const gen = () => crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']) as Promise<CryptoKey>;
+    const k1 = await gen();
+    const k2 = await gen();
+    const [r1, r2] = await Promise.all([keys.getOrAdd!(k1), keys.getOrAdd!(k2)]);
+    const iv = new Uint8Array(12);
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, r1, new Uint8Array([1, 2, 3]));
+    await expect(crypto.subtle.decrypt({ name: 'AES-GCM', iv }, r2, ct)).resolves.toBeDefined();
+  });
+
+  it('creates and deletes the wrapping key under the cross-tab lock', async () => {
+    const names: string[] = [];
+    const lock = <T>(name: string, fn: () => Promise<T>) => {
+      names.push(name);
+      return fn();
+    };
+    const storage = memoryStorage();
+    const store = new BindingStore({ mode: 'wrapped', storage, wrapKeyStore: indexedDbWrapKeyStore(idb), lock });
+    await store.save(binding(), snapshot);
+    await store.clear({ deleteWrapKey: true });
+    expect(names).toEqual(['sealcomms-binding-wrap', 'sealcomms-binding-wrap']);
+  });
+
+  it('does not delete a record or key that another tab has meanwhile replaced', async () => {
+    const storage = memoryStorage();
+    const keys = indexedDbWrapKeyStore(idb);
+    const tabA = new BindingStore({ mode: 'wrapped', storage, wrapKeyStore: keys });
+    const tabB = new BindingStore({ mode: 'wrapped', storage, wrapKeyStore: keys });
+    await tabA.save(binding(), snapshot);
+    await tabB.save(new Uint8Array(32).fill(4), snapshot); // a new login in tab B
+    await tabA.clear({ deleteWrapKey: true }); // tab A ends its (old) session
+    expect(await keys.get()).not.toBeNull();
+    const loaded = await tabB.load();
+    expect(loaded.status === 'ok' && loaded.session.binding).toEqual(new Uint8Array(32).fill(4));
+  });
+
   it('rejects an invalid mode', () => {
     expect(() => new BindingStore({ mode: 'secret' as never, storage: memoryStorage() })).toThrow(TypeError);
   });
